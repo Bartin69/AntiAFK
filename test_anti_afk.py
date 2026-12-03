@@ -53,6 +53,15 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "diagnostic_capture_interval_seconds"):
             Config(diagnostic_capture_interval_seconds=0).validate()
 
+    def test_validates_safety_probes(self) -> None:
+        Config(safety_probes=[{
+            "label": "captcha",
+            "point": [960, 300],
+            "color": [255, 0, 0],
+        }]).validate()
+        with self.assertRaisesRegex(ValueError, "safety_probes"):
+            Config(safety_probes=[{"label": "broken"}]).validate()
+
 
 class TelegramPairingTests(unittest.TestCase):
     def test_pairing_code_binds_exact_user_and_chat_once(self) -> None:

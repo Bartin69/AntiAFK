@@ -32,5 +32,6 @@
   ],
   "spawn_template_path": "spawn_templates.json",
   "spawn_match_threshold": 0.18,
-  "minimize_to_tray": true
+  "minimize_to_tray": true,
+  "safety_probes": []
 }

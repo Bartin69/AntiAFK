@@ -61,6 +61,7 @@ class Config:
     spawn_template_path: str = "spawn_templates.json"
     spawn_match_threshold: float = 0.18
     minimize_to_tray: bool = True
+    safety_probes: list[dict[str, object]] | None = None
 
     def validate(self) -> None:
         if not self.window_title.strip():
@@ -96,6 +97,16 @@ class Config:
             "" if self.ui_profile_mode == "builtin" else self.ui_profile_path)
         if not 0 < self.spawn_match_threshold <= 1:
             raise ValueError("spawn_match_threshold должен быть от 0 до 1")
+        for index, probe in enumerate(self.safety_probes or []):
+            required = {"label", "point", "color"}
+            if not required.issubset(probe):
+                raise ValueError(f"safety_probes[{index}] содержит не все поля")
+            point = probe["point"]
+            color = probe["color"]
+            if not isinstance(point, list) or len(point) != 2:
+                raise ValueError(f"safety_probes[{index}].point должен быть [x, y]")
+            if not isinstance(color, list) or len(color) != 3:
+                raise ValueError(f"safety_probes[{index}].color должен быть [r, g, b]")
 
     @classmethod
     def load(cls, path: Path = CONFIG_PATH) -> "Config":
@@ -540,6 +551,10 @@ class AntiAfkEngine:
                 self.stop_event.wait(3)
                 continue
             try:
+                danger = self._matched_safety_probe(game)
+                if danger:
+                    self._stop_for_safety_probe(game, danger)
+                    break
                 if self._is_profile_color(game, "pre_start_probe", "pre_start"):
                     self._set_state(
                         EngineState.PRE_START,
@@ -579,6 +594,34 @@ class AntiAfkEngine:
                 self.stop_event.wait(3)
         if self.state != EngineState.ERROR:
             self._set_state(EngineState.STOPPED, "Остановлено")
+
+    def _matched_safety_probe(self, game: WindowInfo) -> str:
+        for probe in self.config.safety_probes or []:
+            point = probe["point"]
+            color = probe["color"]
+            assert isinstance(point, list) and isinstance(color, list)
+            x, y = scale_point(
+                int(point[0]), int(point[1]), game.width, game.height)
+            actual = self.controller.pixel(game.left + x, game.top + y)
+            tolerance = int(probe.get("tolerance", 25))
+            expected = tuple(int(value) for value in color)
+            if all(abs(value - target) <= tolerance
+                   for value, target in zip(actual, expected)):
+                return str(probe["label"])
+        return ""
+
+    def _stop_for_safety_probe(self, game: WindowInfo, label: str) -> None:
+        DIAGNOSTICS_DIR.mkdir(exist_ok=True)
+        screenshot = DIAGNOSTICS_DIR / (
+            "safety-stop-" + time.strftime("%Y%m%d-%H%M%S") + ".bmp")
+        try:
+            self.controller.capture_client(game, screenshot)
+            self.latest_screenshot = screenshot
+        except (OSError, ValueError):
+            logging.exception("Safety screenshot failed")
+        self.last_error = f"Обнаружено защитное состояние: {label}"
+        self._set_state(EngineState.ERROR, self.last_error)
+        self.stop_event.set()
 
     def _handle_unknown_state(self, game: WindowInfo) -> bool:
         now = time.monotonic()
