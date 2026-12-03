@@ -107,7 +107,7 @@ Windows-приложение для автоматизации повторяю�
 "ui_profile_mode": "verify"
 ```
 
-Эталон со всеми полями находится в `profile.example.json`. Локальный профиль
+Эталон со всеми полями находится в `examples/profile.example.json`. Локальный профиль
 исключён из Git, поэтому персональная калибровка не будет опубликована.
 
 Режимы работы:
@@ -203,7 +203,7 @@ Telegram и полностью работает локально.
 
 ```powershell
 py -m pip install -r requirements.txt pyinstaller
-pyinstaller --onefile --windowed --name AntiAFK --hidden-import pystray._win32 anti_afk.py
+pyinstaller --onefile --windowed --name AntiAFK --hidden-import pystray._win32 main.py
 ```
 
 Готовый файл появится в `dist\AntiAFK.exe`. Настройки и Telegram-привязка
@@ -215,7 +215,7 @@ Workflow **Build Windows EXE** в GitHub Actions выполняет ту же с
 ## Тесты
 
 ```powershell
-py -m unittest -v
+py -m unittest discover -s tests -v
 ```
 
 Автоматические тесты проверяют конфигурацию, масштабирование координат и
@@ -227,3 +227,16 @@ py -m unittest -v
 Без включённого Telegram приложение не выполняет сетевых запросов. При включении
 Telegram используется только официальный Bot API. Аналитики, аккаунтов и
 автоматической отправки игровых снимков нет.
+
+## Структура проекта
+
+```text
+antiafk/
+  app.py       — Windows UI, автомат состояний и игровой сценарий
+  telegram.py  — Bot API и одноразовая привязка
+  profiles.py  — встроенные и пользовательские UI-профили
+  spawn.py     — обучаемые сигнатуры точек появления
+examples/      — примеры конфигурации и профиля
+tests/         — автоматические тесты
+main.py        — точка запуска
+```

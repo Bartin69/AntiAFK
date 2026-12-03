@@ -16,17 +16,22 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable
 
-from telegram_control import BotResult, TelegramController
-from ui_profile import UiProfile
-from spawn_templates import SpawnTemplateStore, sample_signature
+from .profiles import UiProfile
+from .spawn import SpawnTemplateStore, sample_signature
+from .telegram import BotResult, TelegramController
 
 
 APP_NAME = "Anti-AFK Universal"
-CONFIG_PATH = Path(__file__).with_name("config.json")
-LOG_PATH = Path(__file__).with_name("anti_afk.log")
-TELEGRAM_BINDING_PATH = Path(__file__).with_name("telegram_binding.json")
-DIAGNOSTICS_DIR = Path(__file__).with_name("diagnostics")
-CUSTOM_PROFILE_PATH = Path(__file__).with_name("ui_profile.json")
+PROJECT_DIR = (
+    Path(sys.executable).resolve().parent
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parent.parent
+)
+CONFIG_PATH = PROJECT_DIR / "config.json"
+LOG_PATH = PROJECT_DIR / "anti_afk.log"
+TELEGRAM_BINDING_PATH = PROJECT_DIR / "telegram_binding.json"
+DIAGNOSTICS_DIR = PROJECT_DIR / "diagnostics"
+CUSTOM_PROFILE_PATH = PROJECT_DIR / "ui_profile.json"
 
 
 @dataclass(frozen=True)

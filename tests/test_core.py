@@ -3,10 +3,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from anti_afk import Config, is_four_by_three, scale_point
-from telegram_control import TelegramController
-from ui_profile import UiProfile
-from spawn_templates import SpawnTemplateStore, signature_distance
+from antiafk.app import Config, is_four_by_three, scale_point
+from antiafk.profiles import UiProfile
+from antiafk.spawn import SpawnTemplateStore, signature_distance
+from antiafk.telegram import TelegramController
 
 
 class AspectRatioTests(unittest.TestCase):
