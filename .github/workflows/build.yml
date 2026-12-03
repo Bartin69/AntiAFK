@@ -7,7 +7,7 @@ on:
       - "v*"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -30,3 +30,21 @@ jobs:
           name: AntiAFK-Windows
           path: dist/AntiAFK.exe
           if-no-files-found: error
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            Первый публичный релиз Anti-AFK Universal.
+
+            Основные возможности:
+            - полный сценарий от лаунчера до маркетплейса;
+            - встроенные, пользовательские и проверочные UI-профили;
+            - обучение маршрута и семантических spawn-шаблонов;
+            - безопасная Telegram-привязка по одноразовому коду;
+            - аварийная остановка, диагностические снимки и safety-пробы;
+            - системный трей и живой журнал.
+
+            Перед использованием прочитайте README и правила игрового сервера.
+          files: dist/AntiAFK.exe
