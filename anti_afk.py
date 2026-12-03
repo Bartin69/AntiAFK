@@ -1,0 +1,949 @@
+from __future__ import annotations
+
+import ctypes
+import json
+import logging
+import os
+import random
+import subprocess
+import sys
+import threading
+import time
+import zipfile
+from dataclasses import dataclass, fields
+from enum import Enum
+from pathlib import Path
+from typing import Callable
+
+from telegram_control import BotResult, TelegramController
+
+
+APP_NAME = "Anti-AFK Universal"
+CONFIG_PATH = Path(__file__).with_name("config.json")
+LOG_PATH = Path(__file__).with_name("anti_afk.log")
+TELEGRAM_BINDING_PATH = Path(__file__).with_name("telegram_binding.json")
+DIAGNOSTICS_DIR = Path(__file__).with_name("diagnostics")
+
+
+@dataclass(frozen=True)
+class Config:
+    window_title: str = "Majestic Multiplayer"
+    launcher_path: str = ""
+    launcher_title: str = "Majestic Launcher"
+    cycle_min_seconds: float = 180.0
+    cycle_max_seconds: float = 360.0
+    walk_min_seconds: float = 1.2
+    walk_max_seconds: float = 2.2
+    turn_min_seconds: float = 0.12
+    turn_max_seconds: float = 0.28
+    background_min_seconds: float = 25.0
+    background_max_seconds: float = 30.0
+    tablet_open_seconds: float = 1.5
+    marketplace_open_seconds: float = 4.5
+    auto_login: bool = True
+    character_slot: int = 1
+    spawn_index: int = 0
+    aspect_tolerance: float = 0.025
+    accept_any_aspect_ratio: bool = True
+    require_borderless_fullscreen: bool = True
+    telegram_enabled: bool = False
+    telegram_token: str = ""
+
+    def validate(self) -> None:
+        if not self.window_title.strip():
+            raise ValueError("window_title не может быть пустым")
+        for minimum, maximum, name in (
+            (self.cycle_min_seconds, self.cycle_max_seconds, "cycle"),
+            (self.walk_min_seconds, self.walk_max_seconds, "walk"),
+            (self.turn_min_seconds, self.turn_max_seconds, "turn"),
+            (self.background_min_seconds, self.background_max_seconds, "background"),
+        ):
+            if minimum <= 0 or maximum < minimum:
+                raise ValueError(f"Некорректный диапазон {name}: {minimum}..{maximum}")
+        if not 0 < self.aspect_tolerance < 0.2:
+            raise ValueError("aspect_tolerance должен быть между 0 и 0.2")
+        if self.character_slot not in (1, 2, 3):
+            raise ValueError("character_slot должен быть 1, 2 или 3")
+        if self.spawn_index < 0:
+            raise ValueError("spawn_index не может быть отрицательным")
+        if self.telegram_enabled and not self.telegram_token.strip():
+            raise ValueError(
+                "Для telegram_enabled=true нужно указать telegram_token")
+
+    @classmethod
+    def load(cls, path: Path = CONFIG_PATH) -> "Config":
+        if not path.exists():
+            config = cls()
+            path.write_text(
+                json.dumps(config.as_dict(), ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            return config
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        known = {item.name for item in fields(cls)}
+        unknown = set(raw) - known
+        if unknown:
+            raise ValueError(f"Неизвестные параметры: {', '.join(sorted(unknown))}")
+        config = cls(**raw)
+        config.validate()
+        return config
+
+    def as_dict(self) -> dict[str, object]:
+        return {item.name: getattr(self, item.name) for item in fields(self)}
+
+
+class EngineState(str, Enum):
+    STOPPED = "остановлено"
+    WAITING_LAUNCHER = "ожидание лаунчера"
+    WAITING_GAME = "ожидание игры"
+    LOADING = "загрузка"
+    PRE_START = "стартовый экран"
+    CHARACTER_SELECT = "выбор персонажа"
+    SPAWN_SELECT = "выбор точки появления"
+    MARKETPLACE = "маркетплейс"
+    ACTIVE_CYCLE = "активный цикл"
+    SLEEPING = "ожидание следующего цикла"
+    ERROR = "ошибка"
+
+
+def is_four_by_three(width: int, height: int, tolerance: float = 0.025) -> bool:
+    return width > 0 and height > 0 and abs(width / height - 4 / 3) <= tolerance
+
+
+def scale_point(x: int, y: int, width: int, height: int) -> tuple[int, int]:
+    """Scale a point measured on the original 1920×1080 UI to a game client."""
+    return round(x * width / 1920), round(y * height / 1080)
+
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    SW_RESTORE = 9
+    GWL_STYLE = -16
+    WS_CAPTION = 0x00C00000
+    WS_THICKFRAME = 0x00040000
+    MONITOR_DEFAULTTONEAREST = 2
+    INPUT_KEYBOARD = 1
+    KEYEVENTF_KEYUP = 0x0002
+    KEYEVENTF_SCANCODE = 0x0008
+    MAPVK_VK_TO_VSC = 0
+    WM_MOUSEMOVE = 0x0200
+    WM_LBUTTONDOWN = 0x0201
+    WM_LBUTTONUP = 0x0202
+    MK_LBUTTON = 0x0001
+
+    VK_W = 0x57
+    VK_A = 0x41
+    VK_D = 0x44
+    VK_S = 0x53
+    VK_C = 0x43
+    VK_ESCAPE = 0x1B
+    VK_DOWN = 0x28
+
+    class RECT(ctypes.Structure):
+        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                    ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+    class POINT(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", RECT),
+                    ("rcWork", RECT), ("dwFlags", wintypes.DWORD)]
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
+                    ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+                    ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong))]
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG),
+                    ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                    ("time", wintypes.DWORD),
+                    ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong))]
+
+    class HARDWAREINPUT(ctypes.Structure):
+        _fields_ = [("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD),
+                    ("wParamH", wintypes.WORD)]
+
+    class INPUT_UNION(ctypes.Union):
+        _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT),
+                    ("hi", HARDWAREINPUT)]
+
+    class INPUT(ctypes.Structure):
+        _fields_ = [("type", wintypes.DWORD), ("union", INPUT_UNION)]
+
+    EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    user32.MonitorFromWindow.restype = wintypes.HMONITOR
+    user32.GetDC.argtypes = [wintypes.HWND]
+    user32.GetDC.restype = wintypes.HDC
+    user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    user32.GetWindowThreadProcessId.argtypes = [
+        wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.SendMessageW.restype = wintypes.LPARAM
+    ctypes.windll.gdi32.GetPixel.argtypes = [
+        wintypes.HDC, ctypes.c_int, ctypes.c_int]
+    ctypes.windll.gdi32.GetPixel.restype = wintypes.DWORD
+
+
+@dataclass(frozen=True)
+class WindowInfo:
+    handle: int
+    title: str
+    width: int
+    height: int
+    left: int
+    top: int
+    borderless_fullscreen: bool
+
+
+class WindowsController:
+    def __init__(self, title_fragment: str):
+        if sys.platform != "win32":
+            raise RuntimeError("Программа работает только в Windows 10/11")
+        self.title_fragment = title_fragment.casefold()
+        self._pressed: set[int] = set()
+        try:
+            user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        except (AttributeError, OSError):
+            user32.SetProcessDPIAware()
+
+    def find_game(self) -> WindowInfo | None:
+        return self.find_window(self.title_fragment)
+
+    def find_window(self, title_fragment: str) -> WindowInfo | None:
+        matches: list[WindowInfo] = []
+        wanted = title_fragment.casefold()
+
+        @EnumWindowsProc
+        def visitor(hwnd: int, _lparam: int) -> bool:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buffer = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buffer, length + 1)
+            title = buffer.value
+            if wanted not in title.casefold():
+                return True
+            rect = RECT()
+            if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
+                return True
+            width, height = rect.right - rect.left, rect.bottom - rect.top
+            origin = POINT(0, 0)
+            user32.ClientToScreen(hwnd, ctypes.byref(origin))
+            matches.append(WindowInfo(
+                handle=int(hwnd), title=title, width=width, height=height,
+                left=origin.x, top=origin.y,
+                borderless_fullscreen=self._is_borderless_fullscreen(hwnd),
+            ))
+            return True
+
+        user32.EnumWindows(visitor, 0)
+        return max(matches, key=lambda item: item.width * item.height, default=None)
+
+    def _is_borderless_fullscreen(self, hwnd: int) -> bool:
+        window_rect = RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(window_rect)):
+            return False
+        monitor = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        info = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+        if not monitor or not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+            return False
+        style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+        fills_monitor = all(abs(a - b) <= 2 for a, b in (
+            (window_rect.left, info.rcMonitor.left),
+            (window_rect.top, info.rcMonitor.top),
+            (window_rect.right, info.rcMonitor.right),
+            (window_rect.bottom, info.rcMonitor.bottom),
+        ))
+        return fills_monitor and not (style & (WS_CAPTION | WS_THICKFRAME))
+
+    def focus(self, hwnd: int) -> bool:
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        previous = user32.GetForegroundWindow()
+        current_thread = kernel32.GetCurrentThreadId()
+        target_thread = user32.GetWindowThreadProcessId(hwnd, None)
+        attached = bool(target_thread and target_thread != current_thread)
+        if attached:
+            user32.AttachThreadInput(current_thread, target_thread, True)
+        try:
+            user32.BringWindowToTop(hwnd)
+            return bool(user32.SetForegroundWindow(hwnd))
+        finally:
+            if attached:
+                user32.AttachThreadInput(current_thread, target_thread, False)
+
+    @staticmethod
+    def foreground_window() -> int:
+        return int(user32.GetForegroundWindow())
+
+    @staticmethod
+    def restore_window(hwnd: int) -> None:
+        if hwnd and user32.IsWindow(hwnd):
+            user32.SetForegroundWindow(hwnd)
+
+    def key_down(self, virtual_key: int) -> None:
+        self._send_key(virtual_key, key_up=False)
+        self._pressed.add(virtual_key)
+
+    def key_up(self, virtual_key: int) -> None:
+        self._send_key(virtual_key, key_up=True)
+        self._pressed.discard(virtual_key)
+
+    def release_all(self) -> None:
+        for virtual_key in tuple(self._pressed):
+            self.key_up(virtual_key)
+
+    def press(self, virtual_key: int, seconds: float = 0.1) -> None:
+        self.key_down(virtual_key)
+        try:
+            time.sleep(seconds)
+        finally:
+            self.key_up(virtual_key)
+
+    @staticmethod
+    def background_click(hwnd: int, client_x: int, client_y: int) -> None:
+        packed = (client_y << 16) | (client_x & 0xFFFF)
+        user32.SendMessageW(hwnd, WM_MOUSEMOVE, 0, packed)
+        time.sleep(0.15)
+        user32.SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, packed)
+        time.sleep(random.uniform(0.07, 0.15))
+        user32.SendMessageW(hwnd, WM_LBUTTONUP, 0, packed)
+
+    @staticmethod
+    def click_client(hwnd: int, client_x: int, client_y: int) -> None:
+        point = POINT(client_x, client_y)
+        if not user32.ClientToScreen(hwnd, ctypes.byref(point)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        user32.SetCursorPos(point.x, point.y)
+        time.sleep(0.2)
+        user32.mouse_event(0x0002, 0, 0, 0, None)
+        time.sleep(0.1)
+        user32.mouse_event(0x0004, 0, 0, 0, None)
+
+    @staticmethod
+    def pixel(screen_x: int, screen_y: int) -> tuple[int, int, int]:
+        dc = user32.GetDC(0)
+        if not dc:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            color = ctypes.windll.gdi32.GetPixel(dc, screen_x, screen_y)
+            if color == 0xFFFFFFFF:
+                raise ctypes.WinError(ctypes.get_last_error())
+            return color & 0xFF, (color >> 8) & 0xFF, (color >> 16) & 0xFF
+        finally:
+            user32.ReleaseDC(0, dc)
+
+    @staticmethod
+    def _send_key(virtual_key: int, key_up: bool) -> None:
+        scan_code = user32.MapVirtualKeyW(virtual_key, MAPVK_VK_TO_VSC)
+        flags = KEYEVENTF_SCANCODE | (KEYEVENTF_KEYUP if key_up else 0)
+        keyboard = KEYBDINPUT(0, scan_code, flags, 0, None)
+        event = INPUT(INPUT_KEYBOARD, INPUT_UNION(ki=keyboard))
+        if user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(INPUT)) != 1:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+class AntiAfkEngine:
+    def __init__(self, config: Config, status: Callable[[str], None]):
+        self.config = config
+        self.status = status
+        self.stop_event = threading.Event()
+        self.controller = WindowsController(config.window_title)
+        self.marketplace_ready = False
+        self.last_category = -1
+        self.launcher_process_started = False
+        self.launcher_login_sent = False
+        self.force_cycle_event = threading.Event()
+        self.state = EngineState.STOPPED
+        self.last_error = ""
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        self.force_cycle_event.set()
+        self.controller.release_all()
+
+    def force_cycle(self) -> None:
+        self.force_cycle_event.set()
+
+    def snapshot(self) -> str:
+        message = f"Состояние: {self.state.value}"
+        if self.last_error:
+            message += f"\nПоследняя ошибка: {self.last_error}"
+        return message
+
+    def _set_state(self, state: EngineState, message: str) -> None:
+        self.state = state
+        self.status(message)
+
+    def run(self) -> None:
+        self._set_state(EngineState.WAITING_GAME, "Ожидание окна игры")
+        while not self.stop_event.is_set():
+            game = self.controller.find_game()
+            if game is None:
+                self._start_or_drive_launcher()
+                self.stop_event.wait(3)
+                continue
+            problem = self._validate_window(game)
+            if problem:
+                self.status(problem)
+                self.stop_event.wait(3)
+                continue
+            try:
+                if self._is_color(game, (634, 216), (0xFF, 0x00, 0x7E), 40):
+                    self._set_state(
+                        EngineState.PRE_START,
+                        "Продолжаю со стартового экрана")
+                    self.controller.focus(game.handle)
+                    self.controller.click_client(
+                        game.handle, *scale_point(960, 540, game.width, game.height))
+                    self.stop_event.wait(3)
+                    continue
+                if self.config.auto_login and self._is_color(
+                        game, (1870, 52), (0xE8, 0x1C, 0x5A), 40):
+                    self.state = EngineState.CHARACTER_SELECT
+                    self._auto_login(game)
+                    continue
+                if not self._is_in_world(game) and not self._is_marketplace(game):
+                    self._set_state(
+                        EngineState.LOADING,
+                        "Игра загружается или экран пока не распознан")
+                    self.stop_event.wait(2)
+                    continue
+                if not self.marketplace_ready:
+                    if not self._is_marketplace(game):
+                        self._recover_marketplace(game)
+                    self.marketplace_ready = True
+                self.state = EngineState.MARKETPLACE
+                self._perform_cycle(game)
+            except OSError as error:
+                logging.exception("Ошибка Win32")
+                self.last_error = str(error)
+                self._set_state(EngineState.ERROR, f"Ошибка ввода: {error}")
+                self.controller.release_all()
+                self.stop_event.wait(3)
+        self._set_state(EngineState.STOPPED, "Остановлено")
+
+    def _start_or_drive_launcher(self) -> None:
+        launcher = self.controller.find_window(self.config.launcher_title)
+        if launcher is None:
+            if not self.config.launcher_path:
+                self._set_state(
+                    EngineState.WAITING_GAME,
+                    "Ожидание игры; launcher_path не задан")
+                return
+            if not self.launcher_process_started:
+                path = Path(self.config.launcher_path).expanduser()
+                if not path.is_file():
+                    self.status(f"Лаунчер не найден: {path}")
+                    return
+                subprocess.Popen([str(path)], cwd=str(path.parent))
+                self.launcher_process_started = True
+                self._set_state(
+                    EngineState.WAITING_LAUNCHER,
+                    "Лаунчер запущен, ожидаю окно")
+            return
+        if self.launcher_login_sent:
+            return
+        self.status("Выполняю вход через лаунчер")
+        if not self.controller.focus(launcher.handle) or self.stop_event.wait(5):
+            return
+        # Coordinates are relative to the 1160×737 launcher window used as reference.
+        project = (50, 132)
+        login = (540, 317)
+        self.controller.click_client(
+            launcher.handle,
+            round(project[0] * launcher.width / 1160),
+            round(project[1] * launcher.height / 737),
+        )
+        if self.stop_event.wait(2):
+            return
+        self.controller.click_client(
+            launcher.handle,
+            round(login[0] * launcher.width / 1160),
+            round(login[1] * launcher.height / 737),
+        )
+        self.launcher_login_sent = True
+        self.status("Команда входа отправлена, ожидаю GTA")
+
+    def _validate_window(self, game: WindowInfo) -> str | None:
+        if (not self.config.accept_any_aspect_ratio
+                and not is_four_by_three(
+                    game.width, game.height, self.config.aspect_tolerance)):
+            return f"Нужно 4:3, сейчас {game.width}×{game.height}"
+        if self.config.require_borderless_fullscreen and not game.borderless_fullscreen:
+            return "Включите режим «Полноэкранный в окне»"
+        return None
+
+    def _is_in_world(self, game: WindowInfo) -> bool:
+        return self._is_color(game, (1888, 25), (0xFF, 0x00, 0x7F), 40)
+
+    def _is_marketplace(self, game: WindowInfo) -> bool:
+        x, y = scale_point(1770, 34, game.width, game.height)
+        r, g, b = self.controller.pixel(game.left + x, game.top + y)
+        return ((40 <= r <= 85 and 110 <= g <= 160 and 190 <= b <= 245)
+                or (15 <= r <= 50 and 45 <= g <= 90 and 85 <= b <= 130))
+
+    def _perform_cycle(self, game: WindowInfo) -> None:
+        categories = (
+            (133, 133), (153, 183), (156, 227), (130, 273), (136, 318),
+            (114, 365), (120, 410), (133, 452), (121, 496), (150, 544),
+            (170, 590),
+        )
+        available = [index for index in range(len(categories))
+                     if index != self.last_category]
+        self.last_category = random.choice(available)
+        category = scale_point(*categories[self.last_category], game.width, game.height)
+        self.status(f"Маркетплейс: категория {self.last_category + 1}")
+        self.controller.background_click(game.handle, *category)
+        if self._wait_background():
+            return
+
+        ad_x = random.randint(*sorted((
+            scale_point(314, 125, game.width, game.height)[0],
+            scale_point(1881, 988, game.width, game.height)[0],
+        )))
+        ad_y = random.randint(*sorted((
+            scale_point(314, 125, game.width, game.height)[1],
+            scale_point(1881, 988, game.width, game.height)[1],
+        )))
+        self.status("Маркетплейс: просмотр объявления")
+        self.controller.background_click(game.handle, ad_x, ad_y)
+        if self._wait_background():
+            return
+
+        self.force_cycle_event.clear()
+        previous = self.controller.foreground_window()
+        self._set_state(
+            EngineState.ACTIVE_CYCLE,
+            f"Активный цикл: {game.width}×{game.height}")
+        if not self.controller.focus(game.handle):
+            self.status("Windows не разрешила активировать игру")
+            self.stop_event.wait(3)
+            return
+        if self.stop_event.wait(0.35):
+            return
+        try:
+            self._press(VK_ESCAPE)
+            self._press(VK_ESCAPE)
+            self._press(VK_ESCAPE)
+            if self._is_color(game, (512, 120), (0xE0, 0x14, 0x6E), 30):
+                self._press(VK_ESCAPE)
+            for gap in (5.0, 4.0):
+                self._hold(VK_W, random.uniform(
+                    self.config.walk_min_seconds, self.config.walk_max_seconds))
+                self._turn_sequence(gap)
+            self._recover_marketplace(game)
+        finally:
+            self.controller.release_all()
+            if previous != game.handle:
+                self.controller.restore_window(previous)
+        delay = random.uniform(
+            self.config.cycle_min_seconds, self.config.cycle_max_seconds)
+        self._set_state(
+            EngineState.SLEEPING,
+            f"Следующий цикл через {delay / 60:.1f} мин")
+        deadline = time.monotonic() + delay
+        while not self.stop_event.is_set() and time.monotonic() < deadline:
+            wait = max(0.0, min(1.0, deadline - time.monotonic()))
+            if self.force_cycle_event.wait(wait):
+                self.force_cycle_event.clear()
+                break
+
+    def _wait_background(self) -> bool:
+        delay = random.uniform(
+            self.config.background_min_seconds, self.config.background_max_seconds)
+        self.status(f"Фоновое ожидание: {delay:.0f} с")
+        deadline = time.monotonic() + delay
+        while time.monotonic() < deadline:
+            if self.stop_event.is_set():
+                return True
+            if self.force_cycle_event.is_set():
+                return False
+            self.stop_event.wait(min(0.5, deadline - time.monotonic()))
+        return False
+
+    def diagnostic_snapshot(self) -> dict[str, object]:
+        result: dict[str, object] = {
+            "state": self.state.value,
+            "last_error": self.last_error,
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        }
+        game = self.controller.find_game()
+        if game is None:
+            result["game_window"] = None
+            return result
+        result["game_window"] = {
+            "title": game.title,
+            "width": game.width,
+            "height": game.height,
+            "left": game.left,
+            "top": game.top,
+            "borderless_fullscreen": game.borderless_fullscreen,
+        }
+        probes = {
+            "pre_start": (634, 216),
+            "character_select": (1870, 52),
+            "hud": (1888, 25),
+            "map": (512, 120),
+            "marketplace": (1770, 34),
+        }
+        colors: dict[str, object] = {}
+        for name, reference in probes.items():
+            x, y = scale_point(*reference, game.width, game.height)
+            try:
+                colors[name] = self.controller.pixel(game.left + x, game.top + y)
+            except OSError as error:
+                colors[name] = {"error": str(error)}
+        result["probe_colors_rgb"] = colors
+        return result
+
+    def _turn_sequence(self, gap: float) -> None:
+        for key in (VK_A, VK_S, VK_C):
+            self._hold(key, random.uniform(
+                self.config.turn_min_seconds, self.config.turn_max_seconds))
+            if key != VK_C and self.stop_event.wait(
+                    max(0.1, random.uniform(gap - 0.5, gap + 0.5))):
+                return
+
+    def _recover_marketplace(self, game: WindowInfo) -> None:
+        if self.stop_event.is_set() or not self.controller.focus(game.handle):
+            return
+        self.stop_event.wait(0.35)
+        self.status("Открываю планшет и маркетплейс")
+        self._press(VK_DOWN)
+        if self.stop_event.wait(self.config.tablet_open_seconds):
+            return
+        self.controller.click_client(
+            game.handle, *scale_point(960, 540, game.width, game.height))
+        if self.stop_event.wait(1.0):
+            return
+        self.controller.click_client(
+            game.handle, *scale_point(1224, 167, game.width, game.height))
+        self.stop_event.wait(self.config.marketplace_open_seconds)
+        self._close_warning(game)
+
+    def _close_warning(self, game: WindowInfo) -> None:
+        for x in range(770, 782, 3):
+            for y in range(436, 440):
+                point = scale_point(x, y, game.width, game.height)
+                r, g, b = self.controller.pixel(game.left + point[0], game.top + point[1])
+                if r > 180 and g < 100 and b < 100:
+                    self.status("Закрываю уведомление маркетплейса")
+                    self.controller.click_client(
+                        game.handle, *scale_point(1084, 630, game.width, game.height))
+                    self.stop_event.wait(1.0)
+                    return
+
+    def _auto_login(self, game: WindowInfo) -> None:
+        slots = {
+            1: ((594, 933), (593, 993)),
+            2: ((982, 929), (959, 993)),
+            3: ((1333, 927), (1323, 993)),
+        }
+        character = self.config.character_slot
+        if character == 3 and self._is_color(
+                game, (1226, 1000), (0xE8, 0x1C, 0x5A), 30):
+            logging.warning("Третий слот недоступен; выбран первый персонаж")
+            character = 1
+        self.status(f"Выбираю персонажа {character}")
+        if not self.controller.focus(game.handle) or self.stop_event.wait(3.0):
+            return
+        select, confirm = slots[character]
+        self.controller.click_client(
+            game.handle, *scale_point(*select, game.width, game.height))
+        if self.stop_event.wait(4.0):
+            return
+        self.controller.click_client(
+            game.handle, *scale_point(*confirm, game.width, game.height))
+        for attempt in range(3):
+            if self._wait_for_spawn_or_world(game, 12 if attempt < 2 else 30):
+                return
+            if attempt < 2:
+                self.status(f"Повтор подтверждения персонажа: {attempt + 2}/3")
+                self.controller.click_client(
+                    game.handle, *scale_point(*confirm, game.width, game.height))
+
+    def _wait_for_spawn_or_world(self, game: WindowInfo, timeout: float) -> bool:
+        self.state = EngineState.SPAWN_SELECT
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not self.stop_event.is_set():
+            if self._is_color(game, (1888, 25), (0xFF, 0x00, 0x7F), 40):
+                self.status("Персонаж уже в игровом мире")
+                return True
+            centers = self._find_spawn_centers(game)
+            if centers:
+                choice = 0 if self.config.spawn_index == 0 else min(
+                    self.config.spawn_index - 1, len(centers) - 1)
+                self.status(
+                    f"Выбираю spawn {choice + 1} из {len(centers)}")
+                self.controller.click_client(
+                    game.handle, centers[choice],
+                    scale_point(0, 965, game.width, game.height)[1])
+                self.stop_event.wait(4)
+                return True
+            self.stop_event.wait(0.5)
+        return False
+
+    def _find_spawn_centers(self, game: WindowInfo) -> list[int]:
+        """Detect the centred row of spawn discs without resolution-specific pixels."""
+        center_x, row_y = scale_point(960, 965, game.width, game.height)
+        pitch = max(20, scale_point(96, 0, game.width, game.height)[0])
+        radius = max(8, scale_point(30, 0, game.width, game.height)[0])
+        best: tuple[float, list[int]] = (0.0, [])
+        for count in range(1, 13):
+            start = round(center_x - (count - 1) * pitch / 2)
+            centers = [start + index * pitch for index in range(count)]
+            scores = [self._spawn_disc_score(game, x, row_y, radius)
+                      for x in centers]
+            score = sum(scores) / count - count * 0.002
+            if min(scores) >= 0.22 and score > best[0]:
+                best = (score, centers)
+        return best[1]
+
+    def _spawn_disc_score(
+            self, game: WindowInfo, center_x: int, center_y: int,
+            radius: int) -> float:
+        dark = 0
+        bright = 0
+        total = 0
+        step = max(2, radius // 7)
+        for dx in range(-radius, radius + 1, step):
+            for dy in range(-radius, radius + 1, step):
+                if dx * dx + dy * dy > radius * radius:
+                    continue
+                r, g, b = self.controller.pixel(
+                    game.left + center_x + dx, game.top + center_y + dy)
+                luminance = (r * 3 + g * 6 + b) / 10
+                dark += luminance < 85
+                bright += luminance > 175
+                total += 1
+        return (dark + bright * 1.8) / max(1, total * 1.8)
+
+    def _is_color(
+            self, game: WindowInfo, point: tuple[int, int],
+            expected: tuple[int, int, int], tolerance: int) -> bool:
+        x, y = scale_point(*point, game.width, game.height)
+        actual = self.controller.pixel(game.left + x, game.top + y)
+        return all(abs(value - target) <= tolerance
+                   for value, target in zip(actual, expected))
+
+    def _press(self, virtual_key: int, seconds: float = 0.1) -> None:
+        if not self.stop_event.is_set():
+            self._hold(virtual_key, seconds)
+
+    def _hold(self, virtual_key: int, seconds: float) -> None:
+        if self.stop_event.is_set():
+            return
+        self.controller.key_down(virtual_key)
+        try:
+            self.stop_event.wait(seconds)
+        finally:
+            self.controller.key_up(virtual_key)
+
+
+class Application:
+    def __init__(self) -> None:
+        import tkinter as tk
+        from tkinter import messagebox, ttk
+
+        self.tk = tk
+        self.messagebox = messagebox
+        self.root = tk.Tk()
+        self.root.title(APP_NAME)
+        self.root.geometry("500x310")
+        self.root.resizable(False, False)
+        self.status_var = tk.StringVar(value="Готово")
+        self.telegram_var = tk.StringVar(value="Telegram отключён")
+        self.engine: AntiAfkEngine | None = None
+        self.thread: threading.Thread | None = None
+        self.config = Config.load()
+        telegram_token = (
+            self.config.telegram_token if self.config.telegram_enabled else "")
+        self.telegram = TelegramController(
+            telegram_token,
+            TELEGRAM_BINDING_PATH,
+            {
+                "start": self.remote_start,
+                "stop": self.remote_stop,
+                "status": self.remote_status,
+                "cycle": self.remote_cycle,
+                "diagnostics": self.remote_diagnostics,
+            },
+        )
+
+        frame = ttk.Frame(self.root, padding=20)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text=APP_NAME, font=("Segoe UI", 17, "bold")).pack(anchor="w")
+        ttk.Label(
+            frame,
+            text="Majestic RP · полноэкранный в окне · любые пропорции экрана",
+            wraplength=460,
+        ).pack(anchor="w", pady=(4, 18))
+        ttk.Label(frame, textvariable=self.status_var, wraplength=460).pack(anchor="w")
+        ttk.Label(
+            frame, textvariable=self.telegram_var, wraplength=460,
+            foreground="#555555",
+        ).pack(anchor="w", pady=(10, 0))
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=(20, 0))
+        self.start_button = ttk.Button(buttons, text="Запустить", command=self.start)
+        self.start_button.pack(side="left")
+        self.stop_button = ttk.Button(
+            buttons, text="Остановить", command=self.stop, state="disabled")
+        self.stop_button.pack(side="left", padx=8)
+        ttk.Button(buttons, text="Настройки", command=self.open_config).pack(side="right")
+        ttk.Button(
+            buttons, text="Telegram", command=self.show_telegram,
+        ).pack(side="right", padx=8)
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.telegram.start()
+        self.refresh_telegram_status()
+
+    def start(self) -> None:
+        if self.thread and self.thread.is_alive():
+            return
+        try:
+            config = Config.load()
+            self.engine = AntiAfkEngine(config, self.set_status)
+        except Exception as error:
+            self.messagebox.showerror(APP_NAME, str(error))
+            return
+        self.start_button.configure(state="disabled")
+        self.stop_button.configure(state="normal")
+        self.thread = threading.Thread(target=self._run_engine, daemon=True)
+        self.thread.start()
+
+    def _run_engine(self) -> None:
+        assert self.engine is not None
+        try:
+            self.engine.run()
+        except Exception as error:
+            logging.exception("Необработанная ошибка")
+            self.set_status(f"Ошибка: {error}")
+        finally:
+            self.root.after(0, lambda: self.start_button.configure(state="normal"))
+            self.root.after(0, lambda: self.stop_button.configure(state="disabled"))
+
+    def stop(self) -> None:
+        if self.engine:
+            self.engine.stop()
+
+    def remote_start(self) -> BotResult:
+        self.root.after(0, self.start)
+        return BotResult("Команда запуска принята.")
+
+    def remote_stop(self) -> BotResult:
+        self.root.after(0, self.stop)
+        return BotResult("Команда остановки принята.")
+
+    def remote_status(self) -> BotResult:
+        if self.engine is None:
+            return BotResult("Состояние: остановлено")
+        return BotResult(self.engine.snapshot())
+
+    def remote_cycle(self) -> BotResult:
+        if self.engine is None or not self.thread or not self.thread.is_alive():
+            return BotResult("Anti-AFK не запущен.")
+        self.engine.force_cycle()
+        return BotResult("Ближайшее ожидание будет пропущено.")
+
+    def remote_diagnostics(self) -> BotResult:
+        DIAGNOSTICS_DIR.mkdir(exist_ok=True)
+        archive = DIAGNOSTICS_DIR / "anti-afk-diagnostics.zip"
+        status = self.engine.snapshot() if self.engine else "Состояние: остановлено"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
+            output.writestr("status.txt", status + "\n")
+            if self.engine:
+                output.writestr(
+                    "screen-state.json",
+                    json.dumps(
+                        self.engine.diagnostic_snapshot(),
+                        ensure_ascii=False, indent=2) + "\n")
+            if LOG_PATH.is_file():
+                output.write(LOG_PATH, "anti_afk.log")
+            if CONFIG_PATH.is_file():
+                safe_config = Config.load().as_dict()
+                safe_config["telegram_token"] = "***"
+                output.writestr(
+                    "config.safe.json",
+                    json.dumps(safe_config, ensure_ascii=False, indent=2) + "\n")
+        return BotResult("Диагностический архив сформирован.", archive)
+
+    def show_telegram(self) -> None:
+        if not self.config.telegram_enabled:
+            self.messagebox.showinfo(
+                "Telegram",
+                "Telegram отключён. Укажите telegram_token и установите "
+                "telegram_enabled=true в config.json, затем перезапустите программу.")
+            return
+        if self.telegram.is_paired:
+            reset = self.messagebox.askyesno(
+                "Telegram",
+                "Telegram уже привязан. Удалить привязку и создать новый код?")
+            if not reset:
+                return
+            code = self.telegram.reset_pairing()
+        else:
+            code = self.telegram.pairing_code()
+        self.refresh_telegram_status()
+        self.messagebox.showinfo(
+            "Привязка Telegram",
+            f"Отправьте вашему боту команду:\n\n/pair {code}\n\n"
+            "Код одноразовый и действует 10 минут.")
+
+    def refresh_telegram_status(self) -> None:
+        if not self.config.telegram_enabled:
+            text = "Telegram: отключён (опционально)"
+        elif self.telegram.is_paired:
+            text = "Telegram: привязан к одному пользователю"
+        else:
+            text = f"Telegram: код привязки {self.telegram.pairing_code()} (10 минут)"
+        self.telegram_var.set(text)
+        if self.root.winfo_exists():
+            self.root.after(3000, self.refresh_telegram_status)
+
+    def set_status(self, text: str) -> None:
+        logging.info(text)
+        self.root.after(0, self.status_var.set, text)
+
+    @staticmethod
+    def open_config() -> None:
+        Config.load()
+        os.startfile(CONFIG_PATH)  # type: ignore[attr-defined]
+
+    def close(self) -> None:
+        self.telegram.stop()
+        self.stop()
+        self.root.destroy()
+
+    def run(self) -> None:
+        self.root.mainloop()
+
+
+def main() -> int:
+    logging.basicConfig(
+        filename=LOG_PATH,
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        encoding="utf-8",
+    )
+    if sys.platform != "win32":
+        print("Anti-AFK работает только в Windows 10/11.", file=sys.stderr)
+        return 1
+    Application().run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

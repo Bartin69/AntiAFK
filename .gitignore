@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+anti_afk.log
+config.json
+telegram_binding.json
+telegram_binding.tmp
+diagnostics/
+build/
+dist/
+*.spec

@@ -1,0 +1,23 @@
+{
+  "window_title": "Majestic Multiplayer",
+  "launcher_path": "C:\\Games\\Majestic Launcher\\Majestic Launcher.exe",
+  "launcher_title": "Majestic Launcher",
+  "cycle_min_seconds": 180.0,
+  "cycle_max_seconds": 360.0,
+  "walk_min_seconds": 1.2,
+  "walk_max_seconds": 2.2,
+  "turn_min_seconds": 0.12,
+  "turn_max_seconds": 0.28,
+  "background_min_seconds": 25.0,
+  "background_max_seconds": 30.0,
+  "tablet_open_seconds": 1.5,
+  "marketplace_open_seconds": 4.5,
+  "auto_login": true,
+  "character_slot": 1,
+  "spawn_index": 0,
+  "aspect_tolerance": 0.025,
+  "accept_any_aspect_ratio": true,
+  "require_borderless_fullscreen": true,
+  "telegram_enabled": false,
+  "telegram_token": ""
+}
