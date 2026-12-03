@@ -1,0 +1,32 @@
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pyinstaller
+      - name: Test
+        run: python -m unittest -v
+      - name: Build
+        run: >-
+          pyinstaller --onefile --windowed --name AntiAFK
+          --hidden-import pystray._win32 anti_afk.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AntiAFK-Windows
+          path: dist/AntiAFK.exe
+          if-no-files-found: error

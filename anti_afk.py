@@ -60,6 +60,7 @@ class Config:
     spawn_priority: list[str] | None = None
     spawn_template_path: str = "spawn_templates.json"
     spawn_match_threshold: float = 0.18
+    minimize_to_tray: bool = True
 
     def validate(self) -> None:
         if not self.window_title.strip():
@@ -1107,6 +1108,9 @@ class Application:
         self.thread: threading.Thread | None = None
         self.learning: GuidedLearning | None = None
         self.pending_spawn_label = ""
+        self.tray_icon: object | None = None
+        self.log_window: object | None = None
+        self.exiting = False
         self.config = Config.load()
         telegram_token = (
             self.config.telegram_token if self.config.telegram_enabled else "")
@@ -1161,8 +1165,12 @@ class Application:
         ttk.Button(
             advanced, text="Telegram", command=self.show_telegram,
         ).pack(side="right", padx=8)
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        ttk.Button(
+            advanced, text="Лог", command=self.show_log,
+        ).pack(side="right")
+        self.root.protocol("WM_DELETE_WINDOW", self.on_window_close)
         self.telegram.start()
+        self.start_tray()
         self.refresh_telegram_status()
         self.root.after(100, self.poll_emergency_hotkey)
 
@@ -1299,6 +1307,11 @@ class Application:
     def set_status(self, text: str) -> None:
         logging.info(text)
         self.root.after(0, self.status_var.set, text)
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.title = f"{APP_NAME}: {text}"  # type: ignore[attr-defined]
+            except Exception:
+                logging.debug("Could not update tray title", exc_info=True)
 
     @staticmethod
     def open_config() -> None:
@@ -1373,6 +1386,96 @@ class Application:
         label = self.pending_spawn_label
         self.pending_spawn_label = ""
         return f"Шаблон spawn «{label}» сохранён. Можно обучить следующий."
+
+    def show_log(self) -> None:
+        if self.log_window is not None:
+            try:
+                self.log_window.deiconify()  # type: ignore[attr-defined]
+                self.log_window.lift()  # type: ignore[attr-defined]
+                return
+            except self.tk.TclError:
+                self.log_window = None
+        window = self.tk.Toplevel(self.root)
+        window.title("Живой журнал Anti-AFK")
+        window.geometry("850x480")
+        text = self.tk.Text(
+            window, wrap="none", state="disabled",
+            font=("Consolas", 10), background="#111111", foreground="#eeeeee")
+        text.pack(fill="both", expand=True)
+        self.log_window = window
+
+        def refresh() -> None:
+            if not window.winfo_exists():
+                return
+            lines: list[str] = []
+            if LOG_PATH.is_file():
+                try:
+                    lines = LOG_PATH.read_text(
+                        encoding="utf-8", errors="replace").splitlines()[-500:]
+                except OSError:
+                    lines = ["Не удалось прочитать anti_afk.log"]
+            text.configure(state="normal")
+            text.delete("1.0", "end")
+            text.insert("end", "\n".join(lines))
+            text.see("end")
+            text.configure(state="disabled")
+            window.after(1000, refresh)
+
+        def closed() -> None:
+            self.log_window = None
+            window.destroy()
+
+        window.protocol("WM_DELETE_WINDOW", closed)
+        refresh()
+
+    def start_tray(self) -> None:
+        if not self.config.minimize_to_tray:
+            return
+        try:
+            import pystray
+            from PIL import Image, ImageDraw
+        except ImportError:
+            logging.info(
+                "Tray disabled: install optional dependencies from requirements.txt")
+            return
+        image = Image.new("RGB", (64, 64), "#20242a")
+        draw = ImageDraw.Draw(image)
+        draw.ellipse((9, 9, 55, 55), fill="#37b26c")
+        draw.rectangle((29, 19, 35, 45), fill="white")
+        menu = pystray.Menu(
+            pystray.MenuItem(
+                "Показать", lambda _icon, _item: self.root.after(0, self.show_main)),
+            pystray.MenuItem(
+                "Запустить", lambda _icon, _item: self.root.after(0, self.start)),
+            pystray.MenuItem(
+                "Остановить", lambda _icon, _item: self.root.after(0, self.stop)),
+            pystray.MenuItem(
+                "Живой лог", lambda _icon, _item: self.root.after(0, self.show_log)),
+            pystray.MenuItem(
+                "Выход", lambda _icon, _item: self.root.after(0, self.exit_app)),
+        )
+        self.tray_icon = pystray.Icon("anti-afk", image, APP_NAME, menu)
+        self.tray_icon.run_detached()
+
+    def show_main(self) -> None:
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+
+    def on_window_close(self) -> None:
+        if self.tray_icon is not None and not self.exiting:
+            self.root.withdraw()
+            return
+        self.exit_app()
+
+    def exit_app(self) -> None:
+        self.exiting = True
+        if self.tray_icon is not None:
+            try:
+                self.tray_icon.stop()  # type: ignore[attr-defined]
+            except Exception:
+                logging.debug("Could not stop tray", exc_info=True)
+        self.close()
 
     def close(self) -> None:
         self.telegram.stop()
