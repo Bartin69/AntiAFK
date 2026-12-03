@@ -22,5 +22,14 @@
   "telegram_token": "",
   "emergency_hotkey_enabled": true,
   "unknown_state_timeout_seconds": 120.0,
-  "diagnostic_capture_interval_seconds": 30.0
+  "diagnostic_capture_interval_seconds": 30.0,
+  "ui_profile_path": "",
+  "ui_profile_mode": "builtin",
+  "spawn_priority": [
+    "personal_house",
+    "family_house",
+    "starting_spawn"
+  ],
+  "spawn_template_path": "spawn_templates.json",
+  "spawn_match_threshold": 0.18
 }

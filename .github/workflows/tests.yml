@@ -16,6 +16,6 @@ jobs:
         with:
           python-version: "3.11"
       - name: Compile
-        run: python -m py_compile anti_afk.py telegram_control.py test_anti_afk.py
+        run: python -m py_compile anti_afk.py telegram_control.py ui_profile.py spawn_templates.py test_anti_afk.py
       - name: Test
         run: python -m unittest -v

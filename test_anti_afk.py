@@ -5,6 +5,8 @@ from pathlib import Path
 
 from anti_afk import Config, is_four_by_three, scale_point
 from telegram_control import TelegramController
+from ui_profile import UiProfile
+from spawn_templates import SpawnTemplateStore, signature_distance
 
 
 class AspectRatioTests(unittest.TestCase):
@@ -74,6 +76,41 @@ class TelegramPairingTests(unittest.TestCase):
             restored = TelegramController(
                 "test-token", Path(directory) / "binding.json", {})
             self.assertTrue(restored._is_authorized(200, 100))
+
+
+class UiProfileTests(unittest.TestCase):
+    def test_default_profile_scales_points(self) -> None:
+        profile = UiProfile.majestic()
+        self.assertEqual(profile.point("screen_center", 1280, 960), (640, 480))
+
+    def test_custom_profile_overrides_single_point(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profile.json"
+            path.write_text(json.dumps({
+                "name": "custom",
+                "points": {"marketplace_icon": [1000, 200]},
+            }), encoding="utf-8")
+            profile = UiProfile.load(str(path))
+            self.assertEqual(profile.points["marketplace_icon"], (1000, 200))
+            self.assertEqual(profile.points["hud_probe"], (1888, 25))
+
+    def test_verify_mode_requires_custom_profile(self) -> None:
+        with self.assertRaisesRegex(ValueError, "ui_profile_path"):
+            Config(ui_profile_mode="verify").validate()
+
+
+class SpawnTemplateTests(unittest.TestCase):
+    def test_distance_and_persistent_match(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "templates.json"
+            store = SpawnTemplateStore(path)
+            reference = [10] * 81
+            store.add("personal_house", reference)
+            restored = SpawnTemplateStore(path)
+            match = restored.match([12] * 81, threshold=0.1)
+            self.assertIsNotNone(match)
+            self.assertEqual(match.label, "personal_house")  # type: ignore[union-attr]
+            self.assertLess(signature_distance(reference, [12] * 81), 0.01)
 
 
 if __name__ == "__main__":

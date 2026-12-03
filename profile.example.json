@@ -1,0 +1,40 @@
+{
+  "name": "majestic-custom",
+  "base_width": 1920,
+  "base_height": 1080,
+  "spawn_pitch": 96,
+  "spawn_radius": 30,
+  "launcher_base_width": 1160,
+  "launcher_base_height": 737,
+  "launcher_points": {
+    "project": [50, 132],
+    "login": [540, 317]
+  },
+  "points": {
+    "pre_start_probe": [634, 216],
+    "screen_center": [960, 540],
+    "character_select_probe": [1870, 52],
+    "character_1": [594, 933],
+    "character_1_confirm": [593, 993],
+    "character_2": [982, 929],
+    "character_2_confirm": [959, 993],
+    "character_3": [1333, 927],
+    "character_3_confirm": [1323, 993],
+    "character_3_locked_probe": [1226, 1000],
+    "hud_probe": [1888, 25],
+    "map_probe": [512, 120],
+    "marketplace_probe": [1770, 34],
+    "marketplace_icon": [1224, 167],
+    "warning_probe_start": [770, 436],
+    "warning_probe_end": [781, 439],
+    "warning_close": [1084, 630],
+    "spawn_center": [960, 965]
+  },
+  "colors": {
+    "pre_start": [255, 0, 126, 40],
+    "character_select": [232, 28, 90, 40],
+    "character_3_locked": [232, 28, 90, 30],
+    "hud": [255, 0, 127, 40],
+    "map": [224, 20, 110, 30]
+  }
+}

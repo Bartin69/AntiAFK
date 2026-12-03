@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Callable
 
 from telegram_control import BotResult, TelegramController
+from ui_profile import UiProfile
+from spawn_templates import SpawnTemplateStore, sample_signature
 
 
 APP_NAME = "Anti-AFK Universal"
@@ -24,6 +26,7 @@ CONFIG_PATH = Path(__file__).with_name("config.json")
 LOG_PATH = Path(__file__).with_name("anti_afk.log")
 TELEGRAM_BINDING_PATH = Path(__file__).with_name("telegram_binding.json")
 DIAGNOSTICS_DIR = Path(__file__).with_name("diagnostics")
+CUSTOM_PROFILE_PATH = Path(__file__).with_name("ui_profile.json")
 
 
 @dataclass(frozen=True)
@@ -52,6 +55,11 @@ class Config:
     emergency_hotkey_enabled: bool = True
     unknown_state_timeout_seconds: float = 120.0
     diagnostic_capture_interval_seconds: float = 30.0
+    ui_profile_path: str = ""
+    ui_profile_mode: str = "builtin"
+    spawn_priority: list[str] | None = None
+    spawn_template_path: str = "spawn_templates.json"
+    spawn_match_threshold: float = 0.18
 
     def validate(self) -> None:
         if not self.window_title.strip():
@@ -78,6 +86,15 @@ class Config:
         if self.diagnostic_capture_interval_seconds <= 0:
             raise ValueError(
                 "diagnostic_capture_interval_seconds должен быть больше нуля")
+        if self.ui_profile_mode not in ("builtin", "custom", "verify"):
+            raise ValueError("ui_profile_mode: допустимы builtin, custom, verify")
+        if self.ui_profile_mode != "builtin" and not self.ui_profile_path.strip():
+            raise ValueError(
+                "Для custom/verify нужно указать ui_profile_path")
+        UiProfile.load(
+            "" if self.ui_profile_mode == "builtin" else self.ui_profile_path)
+        if not 0 < self.spawn_match_threshold <= 1:
+            raise ValueError("spawn_match_threshold должен быть от 0 до 1")
 
     @classmethod
     def load(cls, path: Path = CONFIG_PATH) -> "Config":
@@ -152,6 +169,8 @@ if sys.platform == "win32":
     VK_C = 0x43
     VK_ESCAPE = 0x1B
     VK_DOWN = 0x28
+    VK_F8 = 0x77
+    VK_F9 = 0x78
     VK_F12 = 0x7B
     SRCCOPY = 0x00CC0020
     DIB_RGB_COLORS = 0
@@ -472,6 +491,11 @@ class AntiAfkEngine:
         self.status = status
         self.stop_event = threading.Event()
         self.controller = WindowsController(config.window_title)
+        self.builtin_profile = UiProfile.majestic()
+        self.profile = UiProfile.load(
+            "" if config.ui_profile_mode == "builtin" else config.ui_profile_path)
+        self.spawn_templates = SpawnTemplateStore(
+            Path(config.spawn_template_path).expanduser())
         self.marketplace_ready = False
         self.last_category = -1
         self.launcher_process_started = False
@@ -515,17 +539,19 @@ class AntiAfkEngine:
                 self.stop_event.wait(3)
                 continue
             try:
-                if self._is_color(game, (634, 216), (0xFF, 0x00, 0x7E), 40):
+                if self._is_profile_color(game, "pre_start_probe", "pre_start"):
                     self._set_state(
                         EngineState.PRE_START,
                         "Продолжаю со стартового экрана")
                     self.controller.focus(game.handle)
                     self.controller.click_client(
-                        game.handle, *scale_point(960, 540, game.width, game.height))
+                        game.handle,
+                        *self.profile.point("screen_center", game.width, game.height))
                     self.stop_event.wait(3)
                     continue
-                if self.config.auto_login and self._is_color(
-                        game, (1870, 52), (0xE8, 0x1C, 0x5A), 40):
+                if (self.config.auto_login
+                        and self._is_profile_color(
+                            game, "character_select_probe", "character_select")):
                     self.state = EngineState.CHARACTER_SELECT
                     self._auto_login(game)
                     continue
@@ -612,20 +638,17 @@ class AntiAfkEngine:
         self.status("Выполняю вход через лаунчер")
         if not self.controller.focus(launcher.handle) or self.stop_event.wait(5):
             return
-        # Coordinates are relative to the 1160×737 launcher window used as reference.
-        project = (50, 132)
-        login = (540, 317)
         self.controller.click_client(
             launcher.handle,
-            round(project[0] * launcher.width / 1160),
-            round(project[1] * launcher.height / 737),
+            *self.profile.launcher_point(
+                "project", launcher.width, launcher.height),
         )
         if self.stop_event.wait(2):
             return
         self.controller.click_client(
             launcher.handle,
-            round(login[0] * launcher.width / 1160),
-            round(login[1] * launcher.height / 737),
+            *self.profile.launcher_point(
+                "login", launcher.width, launcher.height),
         )
         self.launcher_login_sent = True
         self.status("Команда входа отправлена, ожидаю GTA")
@@ -640,10 +663,10 @@ class AntiAfkEngine:
         return None
 
     def _is_in_world(self, game: WindowInfo) -> bool:
-        return self._is_color(game, (1888, 25), (0xFF, 0x00, 0x7F), 40)
+        return self._is_profile_color(game, "hud_probe", "hud")
 
     def _is_marketplace(self, game: WindowInfo) -> bool:
-        x, y = scale_point(1770, 34, game.width, game.height)
+        x, y = self.profile.point("marketplace_probe", game.width, game.height)
         r, g, b = self.controller.pixel(game.left + x, game.top + y)
         return ((40 <= r <= 85 and 110 <= g <= 160 and 190 <= b <= 245)
                 or (15 <= r <= 50 and 45 <= g <= 90 and 85 <= b <= 130))
@@ -691,7 +714,7 @@ class AntiAfkEngine:
             self._press(VK_ESCAPE)
             self._press(VK_ESCAPE)
             self._press(VK_ESCAPE)
-            if self._is_color(game, (512, 120), (0xE0, 0x14, 0x6E), 30):
+            if self._is_profile_color(game, "map_probe", "map"):
                 self._press(VK_ESCAPE)
             for gap in (5.0, 4.0):
                 self._hold(VK_W, random.uniform(
@@ -746,15 +769,15 @@ class AntiAfkEngine:
             "borderless_fullscreen": game.borderless_fullscreen,
         }
         probes = {
-            "pre_start": (634, 216),
-            "character_select": (1870, 52),
-            "hud": (1888, 25),
-            "map": (512, 120),
-            "marketplace": (1770, 34),
+            "pre_start": "pre_start_probe",
+            "character_select": "character_select_probe",
+            "hud": "hud_probe",
+            "map": "map_probe",
+            "marketplace": "marketplace_probe",
         }
         colors: dict[str, object] = {}
-        for name, reference in probes.items():
-            x, y = scale_point(*reference, game.width, game.height)
+        for name, point_name in probes.items():
+            x, y = self.profile.point(point_name, game.width, game.height)
             try:
                 colors[name] = self.controller.pixel(game.left + x, game.top + y)
             except OSError as error:
@@ -779,81 +802,126 @@ class AntiAfkEngine:
         if self.stop_event.wait(self.config.tablet_open_seconds):
             return
         self.controller.click_client(
-            game.handle, *scale_point(960, 540, game.width, game.height))
+            game.handle,
+            *self.profile.point("screen_center", game.width, game.height))
         if self.stop_event.wait(1.0):
             return
         self.controller.click_client(
-            game.handle, *scale_point(1224, 167, game.width, game.height))
+            game.handle,
+            *self.profile.point("marketplace_icon", game.width, game.height))
         self.stop_event.wait(self.config.marketplace_open_seconds)
         self._close_warning(game)
 
     def _close_warning(self, game: WindowInfo) -> None:
-        for x in range(770, 782, 3):
-            for y in range(436, 440):
-                point = scale_point(x, y, game.width, game.height)
-                r, g, b = self.controller.pixel(game.left + point[0], game.top + point[1])
+        start = self.profile.point("warning_probe_start", game.width, game.height)
+        end = self.profile.point("warning_probe_end", game.width, game.height)
+        step = max(1, (end[0] - start[0]) // 4)
+        for x in range(start[0], end[0] + 1, step):
+            for y in range(start[1], end[1] + 1):
+                r, g, b = self.controller.pixel(game.left + x, game.top + y)
                 if r > 180 and g < 100 and b < 100:
                     self.status("Закрываю уведомление маркетплейса")
                     self.controller.click_client(
-                        game.handle, *scale_point(1084, 630, game.width, game.height))
+                        game.handle,
+                        *self.profile.point(
+                            "warning_close", game.width, game.height))
                     self.stop_event.wait(1.0)
                     return
 
     def _auto_login(self, game: WindowInfo) -> None:
         slots = {
-            1: ((594, 933), (593, 993)),
-            2: ((982, 929), (959, 993)),
-            3: ((1333, 927), (1323, 993)),
+            1: ("character_1", "character_1_confirm"),
+            2: ("character_2", "character_2_confirm"),
+            3: ("character_3", "character_3_confirm"),
         }
         character = self.config.character_slot
-        if character == 3 and self._is_color(
-                game, (1226, 1000), (0xE8, 0x1C, 0x5A), 30):
+        if (character == 3
+                and self._is_profile_color(
+                    game, "character_3_locked_probe", "character_3_locked")):
             logging.warning("Третий слот недоступен; выбран первый персонаж")
             character = 1
         self.status(f"Выбираю персонажа {character}")
         if not self.controller.focus(game.handle) or self.stop_event.wait(3.0):
             return
-        select, confirm = slots[character]
+        select_name, confirm_name = slots[character]
+        select = self.profile.point(select_name, game.width, game.height)
+        confirm = self.profile.point(confirm_name, game.width, game.height)
         self.controller.click_client(
-            game.handle, *scale_point(*select, game.width, game.height))
+            game.handle, *select)
         if self.stop_event.wait(4.0):
             return
         self.controller.click_client(
-            game.handle, *scale_point(*confirm, game.width, game.height))
+            game.handle, *confirm)
         for attempt in range(3):
             if self._wait_for_spawn_or_world(game, 12 if attempt < 2 else 30):
                 return
             if attempt < 2:
                 self.status(f"Повтор подтверждения персонажа: {attempt + 2}/3")
                 self.controller.click_client(
-                    game.handle, *scale_point(*confirm, game.width, game.height))
+                    game.handle, *confirm)
 
     def _wait_for_spawn_or_world(self, game: WindowInfo, timeout: float) -> bool:
         self.state = EngineState.SPAWN_SELECT
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline and not self.stop_event.is_set():
-            if self._is_color(game, (1888, 25), (0xFF, 0x00, 0x7F), 40):
+            if self._is_in_world(game):
                 self.status("Персонаж уже в игровом мире")
                 return True
             centers = self._find_spawn_centers(game)
             if centers:
-                choice = 0 if self.config.spawn_index == 0 else min(
-                    self.config.spawn_index - 1, len(centers) - 1)
+                choice, label = self._choose_spawn(game, centers)
                 self.status(
-                    f"Выбираю spawn {choice + 1} из {len(centers)}")
+                    f"Выбираю spawn {choice + 1} из {len(centers)}"
+                    + (f" ({label})" if label else ""))
                 self.controller.click_client(
                     game.handle, centers[choice],
-                    scale_point(0, 965, game.width, game.height)[1])
+                    self.profile.point("spawn_center", game.width, game.height)[1])
                 self.stop_event.wait(4)
                 return True
             self.stop_event.wait(0.5)
         return False
 
+    def _choose_spawn(
+            self, game: WindowInfo, centers: list[int]) -> tuple[int, str]:
+        row_y = self.profile.point("spawn_center", game.width, game.height)[1]
+        radius = max(
+            6,
+            round(self.profile.spawn_radius * game.width
+                  / self.profile.base_width * 0.72))
+        labels: list[str] = []
+        for center_x in centers:
+            signature = sample_signature(
+                self.controller.pixel,
+                game.left + center_x,
+                game.top + row_y,
+                radius,
+            )
+            match = self.spawn_templates.match(
+                signature, self.config.spawn_match_threshold)
+            labels.append(match.label if match else "")
+        for preferred in self.config.spawn_priority or []:
+            normalized = preferred.strip().lower().replace(" ", "_")
+            if normalized in labels:
+                index = labels.index(normalized)
+                logging.info(
+                    "Spawn templates: labels=%s, selected priority=%s",
+                    labels, normalized)
+                return index, normalized
+        fallback = 0 if self.config.spawn_index == 0 else min(
+            self.config.spawn_index - 1, len(centers) - 1)
+        logging.info("Spawn templates: labels=%s, fallback=%d", labels, fallback)
+        return fallback, labels[fallback]
+
     def _find_spawn_centers(self, game: WindowInfo) -> list[int]:
         """Detect the centred row of spawn discs without resolution-specific pixels."""
-        center_x, row_y = scale_point(960, 965, game.width, game.height)
-        pitch = max(20, scale_point(96, 0, game.width, game.height)[0])
-        radius = max(8, scale_point(30, 0, game.width, game.height)[0])
+        center_x, row_y = self.profile.point(
+            "spawn_center", game.width, game.height)
+        pitch = max(
+            20,
+            round(self.profile.spawn_pitch * game.width / self.profile.base_width))
+        radius = max(
+            8,
+            round(self.profile.spawn_radius * game.width / self.profile.base_width))
         best: tuple[float, list[int]] = (0.0, [])
         for count in range(1, 13):
             start = round(center_x - (count - 1) * pitch / 2)
@@ -884,11 +952,26 @@ class AntiAfkEngine:
                 total += 1
         return (dark + bright * 1.8) / max(1, total * 1.8)
 
-    def _is_color(
-            self, game: WindowInfo, point: tuple[int, int],
-            expected: tuple[int, int, int], tolerance: int) -> bool:
-        x, y = scale_point(*point, game.width, game.height)
-        actual = self.controller.pixel(game.left + x, game.top + y)
+    def _is_profile_color(
+            self, game: WindowInfo, point_name: str, color_name: str) -> bool:
+        matched = self._profile_color_matches(
+            self.profile, game, point_name, color_name)
+        if self.config.ui_profile_mode != "verify":
+            return matched
+        builtin_matched = self._profile_color_matches(
+            self.builtin_profile, game, point_name, color_name)
+        if matched != builtin_matched:
+            logging.warning(
+                "Profile verification mismatch for %s/%s: custom=%s builtin=%s",
+                point_name, color_name, matched, builtin_matched)
+        return matched and builtin_matched
+
+    def _profile_color_matches(
+            self, profile: UiProfile, game: WindowInfo,
+            point_name: str, color_name: str) -> bool:
+        point = profile.point(point_name, game.width, game.height)
+        expected, tolerance = profile.color(color_name)
+        actual = self.controller.pixel(game.left + point[0], game.top + point[1])
         return all(abs(value - target) <= tolerance
                    for value, target in zip(actual, expected))
 
@@ -906,21 +989,124 @@ class AntiAfkEngine:
             self.controller.key_up(virtual_key)
 
 
+@dataclass(frozen=True)
+class LearningStep:
+    point_name: str
+    instruction: str
+    target: str = "game"
+    color_name: str = ""
+
+
+class GuidedLearning:
+    """Records a user-driven reference route using cursor points and screenshots."""
+
+    def __init__(self, config: Config):
+        character = config.character_slot
+        self.steps = [
+            LearningStep("project", "Наведите курсор на проект Majestic", "launcher"),
+            LearningStep("login", "Наведите курсор на кнопку входа", "launcher"),
+            LearningStep(
+                "pre_start_probe", "Наведите курсор на цветной индикатор стартового экрана",
+                color_name="pre_start"),
+            LearningStep(
+                "character_select_probe", "Наведите курсор на розовый индикатор выбора персонажа",
+                color_name="character_select"),
+            LearningStep(
+                f"character_{character}", f"Наведите курсор на персонажа {character}"),
+            LearningStep(
+                f"character_{character}_confirm",
+                f"Наведите курсор на подтверждение персонажа {character}"),
+            LearningStep("spawn_center", "Наведите курсор на центр ряда точек появления"),
+            LearningStep(
+                "hud_probe", "После появления в мире наведите курсор на цветной HUD-индикатор",
+                color_name="hud"),
+            LearningStep("screen_center", "Откройте планшет и наведите курсор в его центр"),
+            LearningStep("marketplace_icon", "Наведите курсор на иконку маркетплейса"),
+            LearningStep(
+                "marketplace_probe", "Откройте маркетплейс и наведите курсор на стабильную синюю область"),
+        ]
+        self.config = config
+        self.profile = UiProfile.majestic()
+        self.controller = WindowsController(config.window_title)
+        self.index = 0
+        self.session_dir = DIAGNOSTICS_DIR / (
+            "learning-" + time.strftime("%Y%m%d-%H%M%S"))
+        self.completed = False
+
+    @property
+    def instruction(self) -> str:
+        if self.completed:
+            return "Обучение завершено"
+        return (
+            f"Шаг {self.index + 1}/{len(self.steps)}: "
+            f"{self.steps[self.index].instruction}. Нажмите F8 для фиксации.")
+
+    def capture(self) -> str:
+        if self.completed:
+            return self.instruction
+        step = self.steps[self.index]
+        window = (
+            self.controller.find_window(self.config.launcher_title)
+            if step.target == "launcher" else self.controller.find_game())
+        if window is None:
+            return "Нужное окно не найдено. Откройте его и повторите F8."
+        cursor = POINT()
+        if not user32.GetCursorPos(ctypes.byref(cursor)):
+            return "Не удалось прочитать положение курсора."
+        client_x = cursor.x - window.left
+        client_y = cursor.y - window.top
+        if not (0 <= client_x < window.width and 0 <= client_y < window.height):
+            return "Курсор должен находиться внутри нужного окна."
+        if step.target == "launcher":
+            point = (
+                round(client_x * self.profile.launcher_base_width / window.width),
+                round(client_y * self.profile.launcher_base_height / window.height),
+            )
+            assert self.profile.launcher_points is not None
+            self.profile.launcher_points[step.point_name] = point
+        else:
+            point = (
+                round(client_x * self.profile.base_width / window.width),
+                round(client_y * self.profile.base_height / window.height),
+            )
+            self.profile.points[step.point_name] = point
+            if step.color_name:
+                r, g, b = self.controller.pixel(cursor.x, cursor.y)
+                old_tolerance = self.profile.colors.get(
+                    step.color_name, (0, 0, 0, 40))[3]
+                self.profile.colors[step.color_name] = (
+                    r, g, b, old_tolerance)
+        screenshot = self.session_dir / f"{self.index + 1:02d}-{step.point_name}.bmp"
+        self.controller.capture_client(window, screenshot)
+        self.index += 1
+        if self.index >= len(self.steps):
+            self.profile.save(CUSTOM_PROFILE_PATH)
+            self.completed = True
+            return (
+                "Обучение завершено. Профиль сохранён в ui_profile.json. "
+                "Укажите его в настройках и перезапустите программу.")
+        return self.instruction
+
+
 class Application:
     def __init__(self) -> None:
         import tkinter as tk
-        from tkinter import messagebox, ttk
+        from tkinter import messagebox, simpledialog, ttk
 
         self.tk = tk
         self.messagebox = messagebox
+        self.simpledialog = simpledialog
         self.root = tk.Tk()
         self.root.title(APP_NAME)
-        self.root.geometry("500x310")
+        self.root.geometry("500x370")
         self.root.resizable(False, False)
         self.status_var = tk.StringVar(value="Готово")
         self.telegram_var = tk.StringVar(value="Telegram отключён")
+        self.learning_var = tk.StringVar(value="")
         self.engine: AntiAfkEngine | None = None
         self.thread: threading.Thread | None = None
+        self.learning: GuidedLearning | None = None
+        self.pending_spawn_label = ""
         self.config = Config.load()
         telegram_token = (
             self.config.telegram_token if self.config.telegram_enabled else "")
@@ -949,6 +1135,10 @@ class Application:
             frame, textvariable=self.telegram_var, wraplength=460,
             foreground="#555555",
         ).pack(anchor="w", pady=(10, 0))
+        ttk.Label(
+            frame, textvariable=self.learning_var, wraplength=460,
+            foreground="#7a3e00",
+        ).pack(anchor="w", pady=(6, 0))
         buttons = ttk.Frame(frame)
         buttons.pack(fill="x", pady=(20, 0))
         self.start_button = ttk.Button(buttons, text="Запустить", command=self.start)
@@ -957,8 +1147,19 @@ class Application:
             buttons, text="Остановить", command=self.stop, state="disabled")
         self.stop_button.pack(side="left", padx=8)
         ttk.Button(buttons, text="Настройки", command=self.open_config).pack(side="right")
+        advanced = ttk.Frame(frame)
+        advanced.pack(fill="x", pady=(10, 0))
         ttk.Button(
-            buttons, text="Telegram", command=self.show_telegram,
+            advanced, text="Обучение маршрута", command=self.start_learning,
+        ).pack(side="left")
+        ttk.Button(
+            advanced, text="Обучить spawn", command=self.start_spawn_training,
+        ).pack(side="left", padx=8)
+        ttk.Button(
+            advanced, text="Профиль", command=self.open_profile,
+        ).pack(side="right")
+        ttk.Button(
+            advanced, text="Telegram", command=self.show_telegram,
         ).pack(side="right", padx=8)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.telegram.start()
@@ -1074,6 +1275,19 @@ class Application:
             self.root.after(3000, self.refresh_telegram_status)
 
     def poll_emergency_hotkey(self) -> None:
+        if (self.learning and not self.learning.completed
+                and sys.platform == "win32"
+                and user32.GetAsyncKeyState(VK_F8) & 1):
+            try:
+                message = self.learning.capture()
+            except (OSError, ValueError) as error:
+                logging.exception("Learning capture failed")
+                message = f"Ошибка обучения: {error}"
+            self.learning_var.set(message)
+        if (self.pending_spawn_label
+                and sys.platform == "win32"
+                and user32.GetAsyncKeyState(VK_F9) & 1):
+            self.learning_var.set(self.capture_spawn_template())
         if (self.config.emergency_hotkey_enabled
                 and sys.platform == "win32"
                 and user32.GetAsyncKeyState(VK_F12) & 1):
@@ -1090,6 +1304,75 @@ class Application:
     def open_config() -> None:
         Config.load()
         os.startfile(CONFIG_PATH)  # type: ignore[attr-defined]
+
+    def open_profile(self) -> None:
+        if not CUSTOM_PROFILE_PATH.exists():
+            UiProfile.majestic().save(CUSTOM_PROFILE_PATH)
+        os.startfile(CUSTOM_PROFILE_PATH)  # type: ignore[attr-defined]
+        self.messagebox.showinfo(
+            "Профиль интерфейса",
+            "Профиль открыт. После изменения укажите в config.json:\n"
+            '"ui_profile_path": "ui_profile.json"\n\n'
+            "Затем перезапустите программу.")
+
+    def start_learning(self) -> None:
+        if self.thread and self.thread.is_alive():
+            self.messagebox.showwarning(
+                "Обучение", "Сначала остановите автоматизацию.")
+            return
+        if self.learning and not self.learning.completed:
+            restart = self.messagebox.askyesno(
+                "Обучение", "Текущее обучение не завершено. Начать заново?")
+            if not restart:
+                return
+        self.learning = GuidedLearning(Config.load())
+        self.learning_var.set(self.learning.instruction)
+        self.messagebox.showinfo(
+            "Обучение",
+            "Вручную проходите путь, следуя подсказкам в главном окне. "
+            "На каждом шаге наведите курсор на указанный элемент и нажмите F8. "
+            "Программа сохранит точку, цвет и снимок окна.")
+
+    def start_spawn_training(self) -> None:
+        if self.thread and self.thread.is_alive():
+            self.messagebox.showwarning(
+                "Обучение spawn", "Сначала остановите автоматизацию.")
+            return
+        label = self.simpledialog.askstring(
+            "Обучение spawn",
+            "Введите имя точки, например personal_house или family_office:")
+        if not label:
+            return
+        self.pending_spawn_label = label.strip()
+        self.learning_var.set(
+            f"Откройте экран spawn, наведите курсор на иконку "
+            f"{self.pending_spawn_label} и нажмите F9.")
+
+    def capture_spawn_template(self) -> str:
+        config = Config.load()
+        controller = WindowsController(config.window_title)
+        game = controller.find_game()
+        if game is None:
+            return "Окно игры не найдено; повторите F9 после его открытия."
+        cursor = POINT()
+        if not user32.GetCursorPos(ctypes.byref(cursor)):
+            return "Не удалось прочитать положение курсора."
+        if not (game.left <= cursor.x < game.left + game.width
+                and game.top <= cursor.y < game.top + game.height):
+            return "Курсор должен находиться на spawn-иконке внутри игры."
+        profile = UiProfile.load(
+            "" if config.ui_profile_mode == "builtin" else config.ui_profile_path)
+        radius = max(
+            6,
+            round(profile.spawn_radius * game.width
+                  / profile.base_width * 0.72))
+        signature = sample_signature(
+            controller.pixel, cursor.x, cursor.y, radius)
+        store = SpawnTemplateStore(Path(config.spawn_template_path).expanduser())
+        store.add(self.pending_spawn_label, signature)
+        label = self.pending_spawn_label
+        self.pending_spawn_label = ""
+        return f"Шаблон spawn «{label}» сохранён. Можно обучить следующий."
 
     def close(self) -> None:
         self.telegram.stop()

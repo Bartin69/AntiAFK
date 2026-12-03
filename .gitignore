@@ -4,6 +4,9 @@ anti_afk.log
 config.json
 telegram_binding.json
 telegram_binding.tmp
+ui_profile.json
+spawn_templates.json
+spawn_templates.tmp
 diagnostics/
 build/
 dist/
