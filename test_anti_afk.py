@@ -45,6 +45,12 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "telegram_token"):
             Config(telegram_enabled=True, telegram_token="").validate()
 
+    def test_rejects_non_positive_safety_timeouts(self) -> None:
+        with self.assertRaisesRegex(ValueError, "unknown_state_timeout_seconds"):
+            Config(unknown_state_timeout_seconds=0).validate()
+        with self.assertRaisesRegex(ValueError, "diagnostic_capture_interval_seconds"):
+            Config(diagnostic_capture_interval_seconds=0).validate()
+
 
 class TelegramPairingTests(unittest.TestCase):
     def test_pairing_code_binds_exact_user_and_chat_once(self) -> None:

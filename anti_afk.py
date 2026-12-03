@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import random
+import struct
 import subprocess
 import sys
 import threading
@@ -48,6 +49,9 @@ class Config:
     require_borderless_fullscreen: bool = True
     telegram_enabled: bool = False
     telegram_token: str = ""
+    emergency_hotkey_enabled: bool = True
+    unknown_state_timeout_seconds: float = 120.0
+    diagnostic_capture_interval_seconds: float = 30.0
 
     def validate(self) -> None:
         if not self.window_title.strip():
@@ -69,6 +73,11 @@ class Config:
         if self.telegram_enabled and not self.telegram_token.strip():
             raise ValueError(
                 "Для telegram_enabled=true нужно указать telegram_token")
+        if self.unknown_state_timeout_seconds <= 0:
+            raise ValueError("unknown_state_timeout_seconds должен быть больше нуля")
+        if self.diagnostic_capture_interval_seconds <= 0:
+            raise ValueError(
+                "diagnostic_capture_interval_seconds должен быть больше нуля")
 
     @classmethod
     def load(cls, path: Path = CONFIG_PATH) -> "Config":
@@ -120,6 +129,7 @@ if sys.platform == "win32":
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 
     SW_RESTORE = 9
     GWL_STYLE = -16
@@ -142,6 +152,9 @@ if sys.platform == "win32":
     VK_C = 0x43
     VK_ESCAPE = 0x1B
     VK_DOWN = 0x28
+    VK_F12 = 0x7B
+    SRCCOPY = 0x00CC0020
+    DIB_RGB_COLORS = 0
 
     class RECT(ctypes.Structure):
         _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
@@ -176,6 +189,27 @@ if sys.platform == "win32":
     class INPUT(ctypes.Structure):
         _fields_ = [("type", wintypes.DWORD), ("union", INPUT_UNION)]
 
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", wintypes.DWORD),
+            ("biWidth", wintypes.LONG),
+            ("biHeight", wintypes.LONG),
+            ("biPlanes", wintypes.WORD),
+            ("biBitCount", wintypes.WORD),
+            ("biCompression", wintypes.DWORD),
+            ("biSizeImage", wintypes.DWORD),
+            ("biXPelsPerMeter", wintypes.LONG),
+            ("biYPelsPerMeter", wintypes.LONG),
+            ("biClrUsed", wintypes.DWORD),
+            ("biClrImportant", wintypes.DWORD),
+        ]
+
+    class BITMAPINFO(ctypes.Structure):
+        _fields_ = [
+            ("bmiHeader", BITMAPINFOHEADER),
+            ("bmiColors", wintypes.DWORD * 3),
+        ]
+
     EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     user32.GetForegroundWindow.restype = wintypes.HWND
@@ -188,9 +222,28 @@ if sys.platform == "win32":
         wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD
     user32.SendMessageW.restype = wintypes.LPARAM
-    ctypes.windll.gdi32.GetPixel.argtypes = [
+    gdi32.GetPixel.argtypes = [
         wintypes.HDC, ctypes.c_int, ctypes.c_int]
-    ctypes.windll.gdi32.GetPixel.restype = wintypes.DWORD
+    gdi32.GetPixel.restype = wintypes.DWORD
+    gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    gdi32.CreateCompatibleBitmap.argtypes = [
+        wintypes.HDC, ctypes.c_int, ctypes.c_int]
+    gdi32.CreateCompatibleBitmap.restype = wintypes.HANDLE
+    gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HANDLE]
+    gdi32.SelectObject.restype = wintypes.HANDLE
+    gdi32.BitBlt.argtypes = [
+        wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD]
+    gdi32.BitBlt.restype = wintypes.BOOL
+    gdi32.GetDIBits.argtypes = [
+        wintypes.HDC, wintypes.HANDLE, wintypes.UINT, wintypes.UINT,
+        ctypes.c_void_p, ctypes.POINTER(BITMAPINFO), wintypes.UINT]
+    gdi32.GetDIBits.restype = ctypes.c_int
+    gdi32.DeleteObject.argtypes = [wintypes.HANDLE]
+    gdi32.DeleteObject.restype = wintypes.BOOL
+    gdi32.DeleteDC.argtypes = [wintypes.HDC]
+    gdi32.DeleteDC.restype = wintypes.BOOL
 
 
 @dataclass(frozen=True)
@@ -337,12 +390,71 @@ class WindowsController:
         if not dc:
             raise ctypes.WinError(ctypes.get_last_error())
         try:
-            color = ctypes.windll.gdi32.GetPixel(dc, screen_x, screen_y)
+            color = gdi32.GetPixel(dc, screen_x, screen_y)
             if color == 0xFFFFFFFF:
                 raise ctypes.WinError(ctypes.get_last_error())
             return color & 0xFF, (color >> 8) & 0xFF, (color >> 16) & 0xFF
         finally:
             user32.ReleaseDC(0, dc)
+
+    @staticmethod
+    def capture_client(game: WindowInfo, path: Path) -> None:
+        """Capture the game client into a dependency-free 32-bit BMP file."""
+        if game.width <= 0 or game.height <= 0:
+            raise ValueError("Невозможно снять окно с пустым размером")
+        screen_dc = user32.GetDC(0)
+        memory_dc = gdi32.CreateCompatibleDC(screen_dc) if screen_dc else 0
+        bitmap = (
+            gdi32.CreateCompatibleBitmap(screen_dc, game.width, game.height)
+            if screen_dc else 0)
+        previous = 0
+        try:
+            if not screen_dc or not memory_dc or not bitmap:
+                raise ctypes.WinError(ctypes.get_last_error())
+            previous = gdi32.SelectObject(memory_dc, bitmap)
+            if not gdi32.BitBlt(
+                    memory_dc, 0, 0, game.width, game.height,
+                    screen_dc, game.left, game.top, SRCCOPY):
+                raise ctypes.WinError(ctypes.get_last_error())
+            image_size = game.width * game.height * 4
+            pixels = ctypes.create_string_buffer(image_size)
+            info = BITMAPINFO(BITMAPINFOHEADER(
+                ctypes.sizeof(BITMAPINFOHEADER),
+                game.width,
+                -game.height,
+                1,
+                32,
+                0,
+                image_size,
+                0,
+                0,
+                0,
+                0,
+            ))
+            rows = gdi32.GetDIBits(
+                memory_dc, bitmap, 0, game.height, pixels,
+                ctypes.byref(info), DIB_RGB_COLORS)
+            if rows != game.height:
+                raise ctypes.WinError(ctypes.get_last_error())
+            path.parent.mkdir(parents=True, exist_ok=True)
+            file_header = struct.pack(
+                "<2sIHHI", b"BM", 14 + 40 + image_size, 0, 0, 54)
+            dib_header = struct.pack(
+                "<IiiHHIIiiII", 40, game.width, -game.height,
+                1, 32, 0, image_size, 0, 0, 0, 0)
+            with path.open("wb") as output:
+                output.write(file_header)
+                output.write(dib_header)
+                output.write(pixels.raw)
+        finally:
+            if previous and memory_dc:
+                gdi32.SelectObject(memory_dc, previous)
+            if bitmap:
+                gdi32.DeleteObject(bitmap)
+            if memory_dc:
+                gdi32.DeleteDC(memory_dc)
+            if screen_dc:
+                user32.ReleaseDC(0, screen_dc)
 
     @staticmethod
     def _send_key(virtual_key: int, key_up: bool) -> None:
@@ -367,6 +479,9 @@ class AntiAfkEngine:
         self.force_cycle_event = threading.Event()
         self.state = EngineState.STOPPED
         self.last_error = ""
+        self.unknown_since: float | None = None
+        self.last_diagnostic_capture = 0.0
+        self.latest_screenshot: Path | None = None
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -418,8 +533,11 @@ class AntiAfkEngine:
                     self._set_state(
                         EngineState.LOADING,
                         "Игра загружается или экран пока не распознан")
+                    if self._handle_unknown_state(game):
+                        break
                     self.stop_event.wait(2)
                     continue
+                self.unknown_since = None
                 if not self.marketplace_ready:
                     if not self._is_marketplace(game):
                         self._recover_marketplace(game)
@@ -432,7 +550,43 @@ class AntiAfkEngine:
                 self._set_state(EngineState.ERROR, f"Ошибка ввода: {error}")
                 self.controller.release_all()
                 self.stop_event.wait(3)
-        self._set_state(EngineState.STOPPED, "Остановлено")
+        if self.state != EngineState.ERROR:
+            self._set_state(EngineState.STOPPED, "Остановлено")
+
+    def _handle_unknown_state(self, game: WindowInfo) -> bool:
+        now = time.monotonic()
+        if self.unknown_since is None:
+            self.unknown_since = now
+        if (now - self.last_diagnostic_capture
+                >= self.config.diagnostic_capture_interval_seconds):
+            self.last_diagnostic_capture = now
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            screenshot = DIAGNOSTICS_DIR / f"unknown-screen-{stamp}.bmp"
+            try:
+                self.controller.capture_client(game, screenshot)
+                self.latest_screenshot = screenshot
+                self._trim_diagnostic_screenshots()
+                logging.warning("Unknown screen captured: %s", screenshot)
+            except (OSError, ValueError) as error:
+                logging.warning("Could not capture unknown screen: %s", error)
+        elapsed = now - self.unknown_since
+        if elapsed < self.config.unknown_state_timeout_seconds:
+            return False
+        self.last_error = (
+            f"Экран не распознан {elapsed:.0f} секунд; автоматизация остановлена")
+        self._set_state(EngineState.ERROR, self.last_error)
+        self.stop_event.set()
+        return True
+
+    @staticmethod
+    def _trim_diagnostic_screenshots() -> None:
+        screenshots = sorted(
+            DIAGNOSTICS_DIR.glob("unknown-screen-*.bmp"),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+        for old in screenshots[5:]:
+            old.unlink(missing_ok=True)
 
     def _start_or_drive_launcher(self) -> None:
         launcher = self.controller.find_window(self.config.launcher_title)
@@ -809,6 +963,7 @@ class Application:
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.telegram.start()
         self.refresh_telegram_status()
+        self.root.after(100, self.poll_emergency_hotkey)
 
     def start(self) -> None:
         if self.thread and self.thread.is_alive():
@@ -870,6 +1025,11 @@ class Application:
                     json.dumps(
                         self.engine.diagnostic_snapshot(),
                         ensure_ascii=False, indent=2) + "\n")
+                if (self.engine.latest_screenshot
+                        and self.engine.latest_screenshot.is_file()):
+                    output.write(
+                        self.engine.latest_screenshot,
+                        self.engine.latest_screenshot.name)
             if LOG_PATH.is_file():
                 output.write(LOG_PATH, "anti_afk.log")
             if CONFIG_PATH.is_file():
@@ -912,6 +1072,15 @@ class Application:
         self.telegram_var.set(text)
         if self.root.winfo_exists():
             self.root.after(3000, self.refresh_telegram_status)
+
+    def poll_emergency_hotkey(self) -> None:
+        if (self.config.emergency_hotkey_enabled
+                and sys.platform == "win32"
+                and user32.GetAsyncKeyState(VK_F12) & 1):
+            self.stop()
+            self.set_status("Аварийная остановка по F12")
+        if self.root.winfo_exists():
+            self.root.after(100, self.poll_emergency_hotkey)
 
     def set_status(self, text: str) -> None:
         logging.info(text)

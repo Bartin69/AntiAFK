@@ -19,5 +19,8 @@
   "accept_any_aspect_ratio": true,
   "require_borderless_fullscreen": true,
   "telegram_enabled": false,
-  "telegram_token": ""
+  "telegram_token": "",
+  "emergency_hotkey_enabled": true,
+  "unknown_state_timeout_seconds": 120.0,
+  "diagnostic_capture_interval_seconds": 30.0
 }
