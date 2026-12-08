@@ -2,8 +2,27 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from antiafk.app import Config, is_four_by_three, scale_point
+from antiafk.app import (
+    AntiAfkEngine,
+    Config,
+    MOVEMENT_KEYS,
+    TABLET_VIRTUAL_KEY,
+    WindowInfo,
+    chevron_is_expanded,
+    is_four_by_three,
+    is_game_process_executable,
+    is_hospital_modal_pattern,
+    is_current_map_pattern,
+    is_launcher_executable,
+    is_pause_menu_pattern,
+    is_shutdown_notice_pattern,
+    discover_launcher_path,
+    keyboard_input_flags,
+    scale_point,
+)
 from antiafk.profiles import UiProfile
 from antiafk.spawn import SpawnTemplateStore, signature_distance
 from antiafk.telegram import TelegramController
@@ -24,12 +43,232 @@ class AspectRatioTests(unittest.TestCase):
         self.assertEqual(scale_point(1920, 1080, 1280, 960), (1280, 960))
 
 
+class GameProcessTests(unittest.TestCase):
+    def test_recognizes_gta_executable_name_or_path(self) -> None:
+        self.assertTrue(is_game_process_executable("GTA5.exe"))
+        self.assertTrue(is_game_process_executable(r"C:\\Games\\GTA5.EXE"))
+
+    def test_rejects_launcher_and_unrelated_processes(self) -> None:
+        self.assertFalse(is_game_process_executable("Majestic Launcher.exe"))
+        self.assertFalse(is_game_process_executable("explorer.exe"))
+
+
+class KeyboardInputTests(unittest.TestCase):
+    def test_insert_is_sent_as_an_extended_scan_code(self) -> None:
+        self.assertEqual(keyboard_input_flags(TABLET_VIRTUAL_KEY), 0x0009)
+        self.assertEqual(
+            keyboard_input_flags(TABLET_VIRTUAL_KEY, key_up=True), 0x000B)
+
+    def test_movement_keys_are_not_extended(self) -> None:
+        for key in MOVEMENT_KEYS:
+            with self.subTest(key=key):
+                self.assertEqual(keyboard_input_flags(key), 0x0008)
+
+
+class PaydayMenuTests(unittest.TestCase):
+    def test_detects_collapsed_and_expanded_character_chevron(self) -> None:
+        self.assertFalse(chevron_is_expanded((33, 33, 33), (144, 144, 144)))
+        self.assertTrue(chevron_is_expanded((144, 144, 144), (33, 33, 33)))
+
+    def test_rejects_ambiguous_chevron_pixels(self) -> None:
+        self.assertIsNone(chevron_is_expanded((40, 40, 40), (45, 45, 45)))
+
+
+class MapRecognitionTests(unittest.TestCase):
+    def test_recognizes_attached_current_map_colors(self) -> None:
+        self.assertTrue(is_current_map_pattern(
+            (240, 240, 240),
+            (240, 240, 240),
+            (23, 21, 17),
+            (34, 34, 34),
+        ))
+
+    def test_rejects_world_like_mixed_pixels(self) -> None:
+        self.assertFalse(is_current_map_pattern(
+            (240, 240, 240),
+            (90, 110, 130),
+            (23, 21, 17),
+            (34, 34, 34),
+        ))
+
+    def test_recognizes_attached_information_pause_tab(self) -> None:
+        self.assertTrue(is_pause_menu_pattern(
+            (54, 59, 64),
+            (32, 30, 27),
+            (240, 240, 240),
+            (240, 240, 240),
+            (48, 47, 45),
+            (34, 33, 30),
+            (34, 32, 29),
+        ))
+
+    def test_recognizes_map_tab_as_pause_menu(self) -> None:
+        self.assertTrue(is_pause_menu_pattern(
+            (240, 240, 240),
+            (240, 240, 240),
+            (34, 31, 27),
+            (23, 22, 18),
+            (24, 22, 18),
+            (27, 25, 21),
+            (34, 34, 34),
+        ))
+
+
+class ShutdownNoticeTests(unittest.TestCase):
+    def test_recognizes_attached_windows_shutdown_notice(self) -> None:
+        self.assertTrue(is_shutdown_notice_pattern(
+            (0, 103, 179),
+            (0, 103, 179),
+            (0, 103, 179),
+            (147, 197, 238),
+        ))
+
+    def test_rejects_an_ordinary_blue_game_area(self) -> None:
+        self.assertFalse(is_shutdown_notice_pattern(
+            (0, 103, 179),
+            (0, 103, 179),
+            (30, 80, 120),
+            (60, 90, 130),
+        ))
+
+
+class HospitalModalTests(unittest.TestCase):
+    def test_recognizes_attached_hospital_modal(self) -> None:
+        self.assertTrue(is_hospital_modal_pattern(
+            (17, 17, 17),
+            (17, 16, 16),
+            (68, 34, 40),
+            (36, 33, 32),
+            (179, 172, 169),
+            (201, 198, 199),
+        ))
+
+    def test_rejects_dark_world_without_hospital_buttons(self) -> None:
+        self.assertFalse(is_hospital_modal_pattern(
+            (17, 17, 17),
+            (17, 16, 16),
+            (35, 35, 35),
+            (36, 33, 32),
+            (179, 172, 169),
+            (201, 198, 199),
+        ))
+
+
+class MarketplaceRecoveryTests(unittest.TestCase):
+    def test_uses_insert_and_only_succeeds_after_marketplace_is_visible(self) -> None:
+        class StopEvent:
+            @staticmethod
+            def is_set() -> bool:
+                return False
+
+            @staticmethod
+            def wait(_seconds: float) -> bool:
+                return False
+
+        class Controller:
+            def __init__(self) -> None:
+                self.clicks: list[tuple[int, int, int]] = []
+
+            @staticmethod
+            def focus(_handle: int) -> bool:
+                return True
+
+            def click_client(self, handle: int, x: int, y: int) -> None:
+                self.clicks.append((handle, x, y))
+
+        engine = object.__new__(AntiAfkEngine)
+        engine.stop_event = StopEvent()  # type: ignore[assignment]
+        engine.controller = Controller()  # type: ignore[assignment]
+        engine.config = SimpleNamespace(
+            tablet_open_seconds=0.0,
+            marketplace_open_seconds=0.0,
+            timing_jitter_ratio=0.2,
+        )
+        engine.profile = UiProfile.majestic()
+        pressed: list[int] = []
+        engine._press = pressed.append  # type: ignore[method-assign]
+        states = iter((False, True))
+        engine._is_marketplace = lambda _game: next(states)  # type: ignore[method-assign]
+        engine._close_warning = lambda _game: None  # type: ignore[method-assign]
+        engine.status = lambda _message: None
+        game = WindowInfo(7, "game", 1920, 1080, 0, 0, True)
+
+        self.assertTrue(engine._recover_marketplace(game))
+        self.assertEqual(pressed, [TABLET_VIRTUAL_KEY])
+        self.assertEqual(
+            engine.controller.clicks,  # type: ignore[union-attr]
+            [(7, 960, 540), (7, 1224, 167)],
+        )
+
+    def test_closes_three_layers_without_opening_map_again(self) -> None:
+        class StopEvent:
+            @staticmethod
+            def wait(_seconds: float) -> bool:
+                return False
+
+        engine = object.__new__(AntiAfkEngine)
+        engine.config = Config()
+        engine.stop_event = StopEvent()  # type: ignore[assignment]
+        pressed: list[int] = []
+        engine._press = pressed.append  # type: ignore[method-assign]
+        engine._is_pause_menu_open = (  # type: ignore[method-assign]
+            lambda _game: False)
+        engine.status = lambda _message: None
+        game = WindowInfo(7, "game", 1920, 1080, 0, 0, True)
+
+        self.assertTrue(engine._return_to_world(game))
+        self.assertEqual(pressed, [0x1B] * 3)
+
+    def test_closes_map_once_and_stops_sending_escape(self) -> None:
+        class StopEvent:
+            @staticmethod
+            def wait(_seconds: float) -> bool:
+                return False
+
+        engine = object.__new__(AntiAfkEngine)
+        engine.config = Config()
+        engine.stop_event = StopEvent()  # type: ignore[assignment]
+        engine.controller = SimpleNamespace(focus=lambda _handle: True)
+        pressed: list[int] = []
+        engine._press = pressed.append  # type: ignore[method-assign]
+        pause_states = iter((True, True, False))
+        engine._is_pause_menu_open = (  # type: ignore[method-assign]
+            lambda _game: next(pause_states))
+        engine.status = lambda _message: None
+        game = WindowInfo(7, "game", 1920, 1080, 0, 0, True)
+
+        self.assertTrue(engine._return_to_world(game))
+        self.assertEqual(pressed, [0x1B] * 4)
+
+
 class ConfigTests(unittest.TestCase):
+    def test_movement_defaults_match_upstream(self) -> None:
+        config = Config()
+        self.assertEqual(
+            (config.cycle_min_seconds, config.cycle_max_seconds), (120.0, 180.0))
+        self.assertEqual(
+            (config.walk_min_seconds, config.walk_max_seconds), (1.5, 2.5))
+        self.assertEqual(
+            (config.turn_min_seconds, config.turn_max_seconds), (0.08, 0.18))
+
     def test_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
             created = Config.load(path)
             self.assertEqual(created, Config.load(path))
+
+    def test_discovers_launcher_and_rejects_wrong_executable(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            launcher = root / "MajesticLauncher" / "Majestic Launcher.exe"
+            launcher.parent.mkdir()
+            launcher.touch()
+            wrong = root / "MajesticLauncher" / "Other.exe"
+            wrong.touch()
+
+            self.assertEqual(discover_launcher_path("", [root]), launcher.resolve())
+            self.assertTrue(is_launcher_executable(launcher))
+            self.assertFalse(is_launcher_executable(wrong))
 
     def test_rejects_unknown_key(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -53,6 +292,16 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "diagnostic_capture_interval_seconds"):
             Config(diagnostic_capture_interval_seconds=0).validate()
 
+    def test_rejects_invalid_jitter_and_too_frequent_payday_check(self) -> None:
+        with self.assertRaisesRegex(ValueError, "timing_jitter_ratio"):
+            Config(timing_jitter_ratio=0.75).validate()
+        with self.assertRaisesRegex(ValueError, "payday_check_interval_seconds"):
+            Config(payday_check_interval_seconds=30).validate()
+
+    def test_rejects_cycle_pause_longer_than_three_minutes(self) -> None:
+        with self.assertRaisesRegex(ValueError, "cycle_max_seconds"):
+            Config(cycle_max_seconds=181).validate()
+
     def test_validates_safety_probes(self) -> None:
         Config(safety_probes=[{
             "label": "captcha",
@@ -61,6 +310,43 @@ class ConfigTests(unittest.TestCase):
         }]).validate()
         with self.assertRaisesRegex(ValueError, "safety_probes"):
             Config(safety_probes=[{"label": "broken"}]).validate()
+
+
+class MovementSequenceTests(unittest.TestCase):
+    def test_uses_original_w_a_s_c_order_twice_without_d(self) -> None:
+        class StopEvent:
+            def __init__(self) -> None:
+                self.waits: list[float] = []
+
+            @staticmethod
+            def is_set() -> bool:
+                return False
+
+            def wait(self, seconds: float) -> bool:
+                self.waits.append(seconds)
+                return False
+
+        engine = object.__new__(AntiAfkEngine)
+        engine.config = Config()
+        engine.stop_event = StopEvent()  # type: ignore[assignment]
+        held: list[tuple[int, float]] = []
+        engine._hold = lambda key, seconds: held.append(  # type: ignore[method-assign]
+            (key, seconds))
+        engine.status = lambda _message: None
+
+        with patch(
+                "antiafk.app.random.uniform",
+                side_effect=lambda minimum, maximum: (minimum + maximum) / 2):
+            self.assertTrue(engine._walk_sequence())
+
+        self.assertEqual([key for key, _seconds in held], list(MOVEMENT_KEYS) * 2)
+        self.assertNotIn(0x44, MOVEMENT_KEYS)  # D
+        self.assertEqual(
+            [seconds for key, seconds in held if key == 0x57], [2.0, 2.0])
+        self.assertEqual(
+            engine.stop_event.waits,  # type: ignore[union-attr]
+            [0.2, 5.0, 5.0, 0.13, 0.2, 4.0, 4.0, 0.13, 0.5],
+        )
 
 
 class TelegramPairingTests(unittest.TestCase):
@@ -101,7 +387,8 @@ class UiProfileTests(unittest.TestCase):
             }), encoding="utf-8")
             profile = UiProfile.load(str(path))
             self.assertEqual(profile.points["marketplace_icon"], (1000, 200))
-            self.assertEqual(profile.points["hud_probe"], (1888, 25))
+            self.assertEqual(profile.points["hud_probe"], (1823, 27))
+            self.assertEqual(profile.colors["hud"], (255, 255, 255, 35))
 
     def test_verify_mode_requires_custom_profile(self) -> None:
         with self.assertRaisesRegex(ValueError, "ui_profile_path"):

@@ -17,21 +17,52 @@ DEFAULT_POINTS: dict[str, tuple[int, int]] = {
     "character_3": (1333, 927),
     "character_3_confirm": (1323, 993),
     "character_3_locked_probe": (1226, 1000),
-    "hud_probe": (1888, 25),
+    # Current Majestic HUD: stable white pixel inside the top-right logo.
+    # The former (1888, 25) probe now lands on the world background.
+    "hud_probe": (1823, 27),
     "map_probe": (512, 120),
+    # Current GTA pause map at 1920x1080: the selected Map tab is a wide
+    # light strip, while the Information tab and map canvas stay dark.
+    "map_selected_left_probe": (100, 230),
+    "map_selected_right_probe": (600, 230),
+    "map_information_probe": (960, 230),
+    "map_canvas_probe": (1000, 250),
+    "pause_information_left_probe": (760, 230),
+    "pause_information_right_probe": (1200, 230),
+    "pause_settings_left_probe": (1400, 230),
+    "pause_settings_right_probe": (1800, 230),
     "marketplace_probe": (1770, 34),
     "marketplace_icon": (1224, 167),
     "warning_probe_start": (770, 436),
     "warning_probe_end": (781, 439),
     "warning_close": (1084, 630),
     "spawn_center": (960, 965),
+    # F2 menu. These points are stable even when another accordion section is
+    # open; the Character header is always the first row.
+    "payday_character": (150, 111),
+    "payday_character_chevron_top": (254, 109),
+    "payday_character_chevron_bottom": (254, 113),
+    "payday_main": (163, 165),
+    # Windows scheduled-shutdown notification shown over a fullscreen game.
+    "shutdown_notice_left_probe": (650, 440),
+    "shutdown_notice_center_probe": (960, 540),
+    "shutdown_notice_right_probe": (1280, 600),
+    "shutdown_notice_button_probe": (1230, 580),
+    "shutdown_notice_close": (1230, 580),
+    # Explicit hospital modal: "БОЛЬНИЦА — Вы хотите встать с кровати?"
+    "hospital_background_top_probe": (940, 450),
+    "hospital_background_center_probe": (960, 520),
+    "hospital_left_button_probe": (800, 580),
+    "hospital_right_button_probe": (1050, 580),
+    "hospital_outside_left_probe": (690, 500),
+    "hospital_outside_right_probe": (1230, 500),
 }
 
 DEFAULT_COLORS: dict[str, tuple[int, int, int, int]] = {
     "pre_start": (0xFF, 0x00, 0x7E, 40),
     "character_select": (0xE8, 0x1C, 0x5A, 40),
     "character_3_locked": (0xE8, 0x1C, 0x5A, 30),
-    "hud": (0xFF, 0x00, 0x7F, 40),
+    "hud": (0xFF, 0xFF, 0xFF, 35),
     "map": (0xE0, 0x14, 0x6E, 30),
 }
 

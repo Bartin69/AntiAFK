@@ -11,128 +11,67 @@ import sys
 import threading
 import time
 import zipfile
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import Callable
 
+from .config import Config, discover_launcher_path, is_launcher_executable
+from .detection import (
+    chevron_is_expanded,
+    is_current_map_pattern,
+    is_hospital_modal_pattern,
+    is_pause_menu_pattern,
+    is_shutdown_notice_pattern,
+)
+from .ocr import (
+    OcrSnapshot,
+    OcrUnavailable,
+    parse_payday_snapshot,
+    recognize_image,
+)
+from .paths import (
+    CONFIG_PATH,
+    CUSTOM_PROFILE_PATH,
+    DIAGNOSTICS_DIR,
+    LOG_PATH,
+    PROJECT_DIR,
+    TELEGRAM_BINDING_PATH,
+)
 from .profiles import UiProfile
 from .spawn import SpawnTemplateStore, sample_signature
 from .telegram import BotResult, TelegramController
 
 
 APP_NAME = "Anti-AFK Universal"
-PROJECT_DIR = (
-    Path(sys.executable).resolve().parent
-    if getattr(sys, "frozen", False)
-    else Path(__file__).resolve().parent.parent
-)
-CONFIG_PATH = PROJECT_DIR / "config.json"
-LOG_PATH = PROJECT_DIR / "anti_afk.log"
-TELEGRAM_BINDING_PATH = PROJECT_DIR / "telegram_binding.json"
-DIAGNOSTICS_DIR = PROJECT_DIR / "diagnostics"
-CUSTOM_PROFILE_PATH = PROJECT_DIR / "ui_profile.json"
+GAME_PROCESS_EXECUTABLES = frozenset({"gta5.exe"})
+TABLET_VIRTUAL_KEY = 0x2D  # Insert in the current Majestic key bindings.
+VK_W = 0x57
+VK_A = 0x41
+VK_S = 0x53
+VK_C = 0x43
+MOVEMENT_KEYS = (VK_W, VK_A, VK_S, VK_C)
+EXTENDED_VIRTUAL_KEYS = frozenset({
+    0x21, 0x22, 0x23, 0x24,  # PageUp, PageDown, End, Home
+    0x25, 0x26, 0x27, 0x28,  # Left, Up, Right, Down
+    0x2D, 0x2E,              # Insert, Delete
+    0x2C,                    # PrintScreen
+    0x90,                    # NumLock
+    0x6F,                    # Numpad Divide
+    0xA3, 0xA5,              # Right Ctrl, Right Alt
+})
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_SCANCODE = 0x0008
 
 
-@dataclass(frozen=True)
-class Config:
-    window_title: str = "Majestic Multiplayer"
-    launcher_path: str = ""
-    launcher_title: str = "Majestic Launcher"
-    cycle_min_seconds: float = 180.0
-    cycle_max_seconds: float = 360.0
-    walk_min_seconds: float = 1.2
-    walk_max_seconds: float = 2.2
-    turn_min_seconds: float = 0.12
-    turn_max_seconds: float = 0.28
-    background_min_seconds: float = 25.0
-    background_max_seconds: float = 30.0
-    tablet_open_seconds: float = 1.5
-    marketplace_open_seconds: float = 4.5
-    auto_login: bool = True
-    character_slot: int = 1
-    spawn_index: int = 0
-    aspect_tolerance: float = 0.025
-    accept_any_aspect_ratio: bool = True
-    require_borderless_fullscreen: bool = True
-    telegram_enabled: bool = False
-    telegram_token: str = ""
-    emergency_hotkey_enabled: bool = True
-    unknown_state_timeout_seconds: float = 120.0
-    diagnostic_capture_interval_seconds: float = 30.0
-    ui_profile_path: str = ""
-    ui_profile_mode: str = "builtin"
-    spawn_priority: list[str] | None = None
-    spawn_template_path: str = "spawn_templates.json"
-    spawn_match_threshold: float = 0.18
-    minimize_to_tray: bool = True
-    safety_probes: list[dict[str, object]] | None = None
-
-    def validate(self) -> None:
-        if not self.window_title.strip():
-            raise ValueError("window_title не может быть пустым")
-        for minimum, maximum, name in (
-            (self.cycle_min_seconds, self.cycle_max_seconds, "cycle"),
-            (self.walk_min_seconds, self.walk_max_seconds, "walk"),
-            (self.turn_min_seconds, self.turn_max_seconds, "turn"),
-            (self.background_min_seconds, self.background_max_seconds, "background"),
-        ):
-            if minimum <= 0 or maximum < minimum:
-                raise ValueError(f"Некорректный диапазон {name}: {minimum}..{maximum}")
-        if not 0 < self.aspect_tolerance < 0.2:
-            raise ValueError("aspect_tolerance должен быть между 0 и 0.2")
-        if self.character_slot not in (1, 2, 3):
-            raise ValueError("character_slot должен быть 1, 2 или 3")
-        if self.spawn_index < 0:
-            raise ValueError("spawn_index не может быть отрицательным")
-        if self.telegram_enabled and not self.telegram_token.strip():
-            raise ValueError(
-                "Для telegram_enabled=true нужно указать telegram_token")
-        if self.unknown_state_timeout_seconds <= 0:
-            raise ValueError("unknown_state_timeout_seconds должен быть больше нуля")
-        if self.diagnostic_capture_interval_seconds <= 0:
-            raise ValueError(
-                "diagnostic_capture_interval_seconds должен быть больше нуля")
-        if self.ui_profile_mode not in ("builtin", "custom", "verify"):
-            raise ValueError("ui_profile_mode: допустимы builtin, custom, verify")
-        if self.ui_profile_mode != "builtin" and not self.ui_profile_path.strip():
-            raise ValueError(
-                "Для custom/verify нужно указать ui_profile_path")
-        UiProfile.load(
-            "" if self.ui_profile_mode == "builtin" else self.ui_profile_path)
-        if not 0 < self.spawn_match_threshold <= 1:
-            raise ValueError("spawn_match_threshold должен быть от 0 до 1")
-        for index, probe in enumerate(self.safety_probes or []):
-            required = {"label", "point", "color"}
-            if not required.issubset(probe):
-                raise ValueError(f"safety_probes[{index}] содержит не все поля")
-            point = probe["point"]
-            color = probe["color"]
-            if not isinstance(point, list) or len(point) != 2:
-                raise ValueError(f"safety_probes[{index}].point должен быть [x, y]")
-            if not isinstance(color, list) or len(color) != 3:
-                raise ValueError(f"safety_probes[{index}].color должен быть [r, g, b]")
-
-    @classmethod
-    def load(cls, path: Path = CONFIG_PATH) -> "Config":
-        if not path.exists():
-            config = cls()
-            path.write_text(
-                json.dumps(config.as_dict(), ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            return config
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        known = {item.name for item in fields(cls)}
-        unknown = set(raw) - known
-        if unknown:
-            raise ValueError(f"Неизвестные параметры: {', '.join(sorted(unknown))}")
-        config = cls(**raw)
-        config.validate()
-        return config
-
-    def as_dict(self) -> dict[str, object]:
-        return {item.name: getattr(self, item.name) for item in fields(self)}
+def keyboard_input_flags(virtual_key: int, key_up: bool = False) -> int:
+    flags = KEYEVENTF_SCANCODE
+    if virtual_key in EXTENDED_VIRTUAL_KEYS:
+        flags |= KEYEVENTF_EXTENDEDKEY
+    if key_up:
+        flags |= KEYEVENTF_KEYUP
+    return flags
 
 
 class EngineState(str, Enum):
@@ -146,6 +85,7 @@ class EngineState(str, Enum):
     MARKETPLACE = "маркетплейс"
     ACTIVE_CYCLE = "активный цикл"
     SLEEPING = "ожидание следующего цикла"
+    SAFETY_STOP = "защитная остановка"
     ERROR = "ошибка"
 
 
@@ -156,6 +96,12 @@ def is_four_by_three(width: int, height: int, tolerance: float = 0.025) -> bool:
 def scale_point(x: int, y: int, width: int, height: int) -> tuple[int, int]:
     """Scale a point measured on the original 1920×1080 UI to a game client."""
     return round(x * width / 1920), round(y * height / 1080)
+
+
+def is_game_process_executable(value: str) -> bool:
+    """Return whether a process path/name belongs to the GTA game client."""
+    executable = value.strip().replace("\\", "/").rsplit("/", 1)[-1].casefold()
+    return executable in GAME_PROCESS_EXECUTABLES
 
 
 if sys.platform == "win32":
@@ -171,26 +117,20 @@ if sys.platform == "win32":
     WS_THICKFRAME = 0x00040000
     MONITOR_DEFAULTTONEAREST = 2
     INPUT_KEYBOARD = 1
-    KEYEVENTF_KEYUP = 0x0002
-    KEYEVENTF_SCANCODE = 0x0008
     MAPVK_VK_TO_VSC = 0
     WM_MOUSEMOVE = 0x0200
     WM_LBUTTONDOWN = 0x0201
     WM_LBUTTONUP = 0x0202
     MK_LBUTTON = 0x0001
 
-    VK_W = 0x57
-    VK_A = 0x41
-    VK_D = 0x44
-    VK_S = 0x53
-    VK_C = 0x43
     VK_ESCAPE = 0x1B
-    VK_DOWN = 0x28
+    VK_F2 = 0x71
     VK_F8 = 0x77
     VK_F9 = 0x78
     VK_F12 = 0x7B
     SRCCOPY = 0x00CC0020
     DIB_RGB_COLORS = 0
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
     class RECT(ctypes.Structure):
         _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
@@ -280,6 +220,16 @@ if sys.platform == "win32":
     gdi32.DeleteObject.restype = wintypes.BOOL
     gdi32.DeleteDC.argtypes = [wintypes.HDC]
     gdi32.DeleteDC.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = [
+        wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
 
 
 @dataclass(frozen=True)
@@ -305,28 +255,52 @@ class WindowsController:
             user32.SetProcessDPIAware()
 
     def find_game(self) -> WindowInfo | None:
-        return self.find_window(self.title_fragment)
+        # Majestic has changed the window caption more than once. Keep the
+        # configurable title as the preferred match, then use the GTA process
+        # owner as a stable fallback (the same strategy as the upstream app).
+        return (self.find_window(self.title_fragment)
+                or self.find_process_window(GAME_PROCESS_EXECUTABLES))
 
     def find_window(self, title_fragment: str) -> WindowInfo | None:
-        matches: list[WindowInfo] = []
         wanted = title_fragment.casefold()
+
+        return self._find_windows(
+            lambda _hwnd, title: wanted in title.casefold())
+
+    def find_process_window(
+            self, executable_names: frozenset[str]) -> WindowInfo | None:
+        wanted = {name.casefold() for name in executable_names}
+        return self._find_windows(
+            lambda hwnd, _title: self._window_process_executable(hwnd) in wanted,
+            minimum_size=200,
+        )
+
+    def _find_windows(
+            self,
+            accepts: Callable[[int, str], bool],
+            minimum_size: int = 1,
+    ) -> WindowInfo | None:
+        matches: list[WindowInfo] = []
 
         @EnumWindowsProc
         def visitor(hwnd: int, _lparam: int) -> bool:
             if not user32.IsWindowVisible(hwnd):
                 return True
             length = user32.GetWindowTextLengthW(hwnd)
-            if length <= 0:
-                return True
             buffer = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(hwnd, buffer, length + 1)
+            if length > 0:
+                user32.GetWindowTextW(hwnd, buffer, length + 1)
             title = buffer.value
-            if wanted not in title.casefold():
+            if not accepts(int(hwnd), title):
                 return True
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, SW_RESTORE)
             rect = RECT()
             if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
                 return True
             width, height = rect.right - rect.left, rect.bottom - rect.top
+            if width < minimum_size or height < minimum_size:
+                return True
             origin = POINT(0, 0)
             user32.ClientToScreen(hwnd, ctypes.byref(origin))
             matches.append(WindowInfo(
@@ -338,6 +312,26 @@ class WindowsController:
 
         user32.EnumWindows(visitor, 0)
         return max(matches, key=lambda item: item.width * item.height, default=None)
+
+    @staticmethod
+    def _window_process_executable(hwnd: int) -> str:
+        process_id = wintypes.DWORD()
+        if not user32.GetWindowThreadProcessId(
+                hwnd, ctypes.byref(process_id)) or not process_id.value:
+            return ""
+        process = kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION, False, process_id.value)
+        if not process:
+            return ""
+        try:
+            capacity = wintypes.DWORD(32768)
+            buffer = ctypes.create_unicode_buffer(capacity.value)
+            if not kernel32.QueryFullProcessImageNameW(
+                    process, 0, buffer, ctypes.byref(capacity)):
+                return ""
+            return buffer.value.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+        finally:
+            kernel32.CloseHandle(process)
 
     def _is_borderless_fullscreen(self, hwnd: int) -> bool:
         window_rect = RECT()
@@ -495,7 +489,7 @@ class WindowsController:
     @staticmethod
     def _send_key(virtual_key: int, key_up: bool) -> None:
         scan_code = user32.MapVirtualKeyW(virtual_key, MAPVK_VK_TO_VSC)
-        flags = KEYEVENTF_SCANCODE | (KEYEVENTF_KEYUP if key_up else 0)
+        flags = keyboard_input_flags(virtual_key, key_up)
         keyboard = KEYBDINPUT(0, scan_code, flags, 0, None)
         event = INPUT(INPUT_KEYBOARD, INPUT_UNION(ki=keyboard))
         if user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(INPUT)) != 1:
@@ -514,6 +508,7 @@ class AntiAfkEngine:
         self.spawn_templates = SpawnTemplateStore(
             Path(config.spawn_template_path).expanduser())
         self.marketplace_ready = False
+        self.marketplace_failure_streak = 0
         self.last_category = -1
         self.launcher_process_started = False
         self.launcher_login_sent = False
@@ -523,6 +518,10 @@ class AntiAfkEngine:
         self.unknown_since: float | None = None
         self.last_diagnostic_capture = 0.0
         self.latest_screenshot: Path | None = None
+        self.next_payday_check_at = time.monotonic()
+        self.last_payday_minutes: int | None = None
+        self.payday_status = "проверка ещё не выполнялась"
+        self.payday_ocr_disabled = False
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -534,6 +533,8 @@ class AntiAfkEngine:
 
     def snapshot(self) -> str:
         message = f"Состояние: {self.state.value}"
+        if self.config.payday_check_enabled:
+            message += f"\nПроверка PayDay: {self.payday_status}"
         if self.last_error:
             message += f"\nПоследняя ошибка: {self.last_error}"
         return message
@@ -556,6 +557,20 @@ class AntiAfkEngine:
                 self.stop_event.wait(3)
                 continue
             try:
+                if self._is_hospital_modal(game):
+                    self._stop_for_hospital(game)
+                    break
+                if self._is_shutdown_notice(game):
+                    # Closing this notification does not cancel the user's
+                    # scheduled shutdown; it only removes the modal overlay.
+                    self.unknown_since = None
+                    self._set_state(
+                        EngineState.LOADING,
+                        "Обнаружено уведомление выключения Windows; закрываю "
+                        "только окно, таймер не отменяю")
+                    self._dismiss_shutdown_notice(game)
+                    self.stop_event.wait(1)
+                    continue
                 danger = self._matched_safety_probe(game)
                 if danger:
                     self._stop_for_safety_probe(game, danger)
@@ -576,7 +591,25 @@ class AntiAfkEngine:
                     self.state = EngineState.CHARACTER_SELECT
                     self._auto_login(game)
                     continue
+                if self._is_pause_menu_open(game):
+                    # Every pause tab is recoverable, never an unknown screen.
+                    # Press Esc only while the map detector remains positive so
+                    # we cannot toggle it open again when the HUD probe is weak.
+                    self.unknown_since = None
+                    self._set_state(
+                        EngineState.LOADING,
+                        "Обнаружено меню паузы; закрываю его")
+                    if self._close_detected_pause_menu(game):
+                        self.marketplace_ready = self._recover_marketplace(game)
+                    self.stop_event.wait(1)
+                    continue
                 if not self._is_in_world(game) and not self._is_marketplace(game):
+                    centers = self._find_spawn_centers(game)
+                    if centers:
+                        self.unknown_since = None
+                        self.state = EngineState.SPAWN_SELECT
+                        self._select_spawn_choice(game, centers)
+                        continue
                     self._set_state(
                         EngineState.LOADING,
                         "Игра загружается или экран пока не распознан")
@@ -586,9 +619,14 @@ class AntiAfkEngine:
                     continue
                 self.unknown_since = None
                 if not self.marketplace_ready:
-                    if not self._is_marketplace(game):
-                        self._recover_marketplace(game)
-                    self.marketplace_ready = True
+                    self.marketplace_ready = (
+                        self._is_marketplace(game)
+                        or self._recover_marketplace(game)
+                    )
+                    if not self.marketplace_ready:
+                        self._wait_for_restricted_interface()
+                        continue
+                    self.marketplace_failure_streak = 0
                 self.state = EngineState.MARKETPLACE
                 self._perform_cycle(game)
             except OSError as error:
@@ -597,7 +635,7 @@ class AntiAfkEngine:
                 self._set_state(EngineState.ERROR, f"Ошибка ввода: {error}")
                 self.controller.release_all()
                 self.stop_event.wait(3)
-        if self.state != EngineState.ERROR:
+        if self.state not in (EngineState.ERROR, EngineState.SAFETY_STOP):
             self._set_state(EngineState.STOPPED, "Остановлено")
 
     def _matched_safety_probe(self, game: WindowInfo) -> str:
@@ -714,6 +752,80 @@ class AntiAfkEngine:
     def _is_in_world(self, game: WindowInfo) -> bool:
         return self._is_profile_color(game, "hud_probe", "hud")
 
+    def _is_pause_menu_open(self, game: WindowInfo) -> bool:
+        colors: list[tuple[int, int, int]] = []
+        for name in (
+            "map_selected_left_probe",
+            "map_selected_right_probe",
+            "pause_information_left_probe",
+            "pause_information_right_probe",
+            "pause_settings_left_probe",
+            "pause_settings_right_probe",
+            "map_canvas_probe",
+        ):
+            x, y = self.profile.point(name, game.width, game.height)
+            colors.append(self.controller.pixel(game.left + x, game.top + y))
+        return is_pause_menu_pattern(*colors)
+
+    def _is_shutdown_notice(self, game: WindowInfo) -> bool:
+        colors: list[tuple[int, int, int]] = []
+        for name in (
+            "shutdown_notice_left_probe",
+            "shutdown_notice_center_probe",
+            "shutdown_notice_right_probe",
+            "shutdown_notice_button_probe",
+        ):
+            x, y = self.profile.point(name, game.width, game.height)
+            colors.append(self.controller.pixel(game.left + x, game.top + y))
+        return is_shutdown_notice_pattern(*colors)
+
+    def _is_hospital_modal(self, game: WindowInfo) -> bool:
+        colors: list[tuple[int, int, int]] = []
+        for name in (
+            "hospital_background_top_probe",
+            "hospital_background_center_probe",
+            "hospital_left_button_probe",
+            "hospital_right_button_probe",
+            "hospital_outside_left_probe",
+            "hospital_outside_right_probe",
+        ):
+            x, y = self.profile.point(name, game.width, game.height)
+            colors.append(self.controller.pixel(game.left + x, game.top + y))
+        return is_hospital_modal_pattern(*colors)
+
+    def _stop_for_hospital(self, game: WindowInfo) -> None:
+        DIAGNOSTICS_DIR.mkdir(exist_ok=True)
+        screenshot = DIAGNOSTICS_DIR / (
+            "hospital-stop-" + time.strftime("%Y%m%d-%H%M%S") + ".bmp")
+        try:
+            self.controller.capture_client(game, screenshot)
+            self.latest_screenshot = screenshot
+        except (OSError, ValueError):
+            logging.exception("Hospital safety screenshot failed")
+        self.last_error = (
+            "Обнаружено окно больницы. AntiAFK остановлен для защиты от бана.")
+        self._set_state(EngineState.SAFETY_STOP, self.last_error)
+        self.controller.release_all()
+        self.stop_event.set()
+
+    def _dismiss_shutdown_notice(self, game: WindowInfo) -> bool:
+        for _ in range(2):
+            if not self._is_shutdown_notice(game):
+                self.status("Уведомление Windows закрыто; продолжаю работу")
+                return True
+            self.controller.click_client(
+                game.handle,
+                *self.profile.point(
+                    "shutdown_notice_close", game.width, game.height),
+            )
+            if self.stop_event.wait(self._jitter(0.8)):
+                return False
+        if self._is_shutdown_notice(game):
+            self.status("Уведомление Windows пока открыто; повторю без остановки")
+            return False
+        self.status("Уведомление Windows закрыто; продолжаю работу")
+        return True
+
     def _is_marketplace(self, game: WindowInfo) -> bool:
         x, y = self.profile.point("marketplace_probe", game.width, game.height)
         r, g, b = self.controller.pixel(game.left + x, game.top + y)
@@ -757,23 +869,32 @@ class AntiAfkEngine:
             self.status("Windows не разрешила активировать игру")
             self.stop_event.wait(3)
             return
-        if self.stop_event.wait(0.35):
+        # Upstream FocusSwitchDelay default.
+        if self.stop_event.wait(self._jitter(0.8)):
             return
         try:
-            self._press(VK_ESCAPE)
-            self._press(VK_ESCAPE)
-            self._press(VK_ESCAPE)
-            if self._is_profile_color(game, "map_probe", "map"):
-                self._press(VK_ESCAPE)
-            for gap in (5.0, 4.0):
-                self._hold(VK_W, random.uniform(
-                    self.config.walk_min_seconds, self.config.walk_max_seconds))
-                self._turn_sequence(gap)
-            self._recover_marketplace(game)
+            if not self._return_to_world(game):
+                self.marketplace_ready = False
+                self.status(
+                    "Не удалось вернуться из карты/меню в игровой мир")
+                return
+            if self._payday_check_due():
+                if not self._check_payday_health(game):
+                    self.marketplace_ready = False
+                    self.status(
+                        "Не удалось закрыть меню проверки PayDay; цикл прерван")
+                    return
+            if not self._walk_sequence():
+                return
+            self.marketplace_ready = self._recover_marketplace(game)
         finally:
             self.controller.release_all()
             if previous != game.handle:
                 self.controller.restore_window(previous)
+        if not self.marketplace_ready:
+            self._wait_for_restricted_interface()
+            return
+        self.marketplace_failure_streak = 0
         delay = random.uniform(
             self.config.cycle_min_seconds, self.config.cycle_max_seconds)
         self._set_state(
@@ -785,6 +906,179 @@ class AntiAfkEngine:
             if self.force_cycle_event.wait(wait):
                 self.force_cycle_event.clear()
                 break
+
+    def _return_to_world(self, game: WindowInfo) -> bool:
+        # Ad -> marketplace -> tablet -> world. Keep a short pause between
+        # layers; sending all ESC events at once can make Majestic open its
+        # pause/map menu after the tablet has already closed.
+        for _ in range(3):
+            self._press(VK_ESCAPE)
+            if self.stop_event.wait(self._jitter(0.5)):
+                return False
+
+        # Depending on whether an advert was open, the fixed three-layer close
+        # can finish in the world or toggle the GTA map. Detect that exact map
+        # instead of relying on the occasionally missing Majestic HUD logo.
+        if self._is_pause_menu_open(game):
+            return self._close_detected_pause_menu(game)
+        return True
+
+    def _close_detected_pause_menu(self, game: WindowInfo) -> bool:
+        if not self.controller.focus(game.handle):
+            self.status("Не удалось активировать игру для закрытия меню паузы")
+            return False
+        for _ in range(4):
+            if not self._is_pause_menu_open(game):
+                self.status("Меню паузы закрыто")
+                return True
+            self.status("Меню паузы открыто: нажимаю Esc")
+            self._press(VK_ESCAPE)
+            if self.stop_event.wait(self._jitter(0.75)):
+                return False
+        if self._is_pause_menu_open(game):
+            self.status(
+                "Меню паузы пока не закрылось; повторю без остановки программы")
+            return False
+        self.status("Меню паузы закрыто")
+        return True
+
+    def _payday_check_due(self) -> bool:
+        return (
+            self.config.payday_check_enabled
+            and not self.payday_ocr_disabled
+            and time.monotonic() >= self.next_payday_check_at
+        )
+
+    def _schedule_next_payday_check(self) -> None:
+        interval = self.config.payday_check_interval_seconds
+        # A nominal ten-minute check happens in an 8–12 minute window so it
+        # does not become a second perfectly periodic automation signature.
+        self.next_payday_check_at = (
+            time.monotonic() + random.uniform(interval * 0.8, interval * 1.2))
+
+    def _check_payday_health(self, game: WindowInfo) -> bool:
+        self._schedule_next_payday_check()
+        self.status("Проверяю работу AntiAFK по таймеру PayDay")
+        menu_was_requested = False
+        menu_closed = True
+        try:
+            if not self.controller.focus(game.handle):
+                self.payday_status = "не удалось активировать окно игры"
+                return True
+            if self.stop_event.wait(self._jitter(0.35)):
+                return False
+            self._press(VK_F2)
+            menu_was_requested = True
+            if self.stop_event.wait(self._jitter(
+                    self.config.payday_menu_open_seconds)):
+                return False
+
+            self._capture_payday_screen(game, "payday-menu-latest.bmp")
+            expanded = self._payday_character_expanded(game)
+            if expanded is None:
+                raise ValueError(
+                    "меню F2 не открылось или стрелка «Персонаж» не распознана")
+            if not expanded:
+                self.status("Открываю F2 → Персонаж")
+                character_point = self.profile.point(
+                    "payday_character", game.width, game.height)
+                self.controller.click_client(game.handle, *character_point)
+                if self.stop_event.wait(self._jitter(1.0)):
+                    return False
+                if self._payday_character_expanded(game) is not True:
+                    raise ValueError(
+                        "не удалось раскрыть раздел «Персонаж»")
+
+            main_point = self.profile.point(
+                "payday_main", game.width, game.height)
+            self.status("Открываю F2 → Персонаж → Основное")
+            self.controller.click_client(game.handle, *main_point)
+            if self.stop_event.wait(self._jitter(1.3)):
+                return False
+            snapshot = self._capture_and_ocr_payday(game)
+            minutes = parse_payday_snapshot(snapshot)
+            if minutes is None:
+                raise ValueError(
+                    "страница «Основное» не открылась или OCR не смог прочитать "
+                    "поле «Время до зарплаты»")
+            self._record_payday_minutes(minutes)
+        except OcrUnavailable as error:
+            self.payday_ocr_disabled = True
+            self.payday_status = str(error)
+            logging.warning("PayDay check disabled: %s", error)
+        except (OSError, RuntimeError, ValueError) as error:
+            self.payday_status = f"ошибка проверки: {error}"
+            logging.warning("PayDay check failed: %s", error)
+        finally:
+            if menu_was_requested:
+                menu_closed = self._close_payday_menu(game)
+        return menu_closed
+
+    def _capture_and_ocr_payday(self, game: WindowInfo) -> OcrSnapshot:
+        screenshot = self._capture_payday_screen(
+            game, "payday-check-latest.bmp")
+        return recognize_image(screenshot)
+
+    def _capture_payday_screen(
+            self, game: WindowInfo, filename: str) -> Path:
+        DIAGNOSTICS_DIR.mkdir(exist_ok=True)
+        screenshot = DIAGNOSTICS_DIR / filename
+        self.controller.capture_client(game, screenshot)
+        self.latest_screenshot = screenshot
+        return screenshot
+
+    def _payday_character_expanded(self, game: WindowInfo) -> bool | None:
+        top_x, top_y = self.profile.point(
+            "payday_character_chevron_top", game.width, game.height)
+        bottom_x, bottom_y = self.profile.point(
+            "payday_character_chevron_bottom", game.width, game.height)
+        top_color = self.controller.pixel(game.left + top_x, game.top + top_y)
+        bottom_color = self.controller.pixel(
+            game.left + bottom_x, game.top + bottom_y)
+        return chevron_is_expanded(top_color, bottom_color)
+
+    def _record_payday_minutes(self, minutes: int) -> None:
+        previous = self.last_payday_minutes
+        self.last_payday_minutes = minutes
+        if previous is None:
+            self.payday_status = f"базовое значение: {minutes} мин"
+            self.status(f"PayDay: сохранено базовое значение {minutes} мин")
+        elif minutes < previous:
+            self.payday_status = f"работает: {previous} → {minutes} мин"
+            self.status(
+                f"AntiAFK работает: PayDay уменьшился {previous} → {minutes} мин")
+        elif minutes > previous:
+            self.payday_status = f"таймер обновился: {previous} → {minutes} мин"
+            self.status(
+                f"AntiAFK работает: PayDay прошёл/обновился "
+                f"{previous} → {minutes} мин")
+        else:
+            self.payday_status = f"ВНИМАНИЕ: осталось {minutes} мин без изменения"
+            logging.warning(
+                "PayDay timer did not change: still %s minutes", minutes)
+            self.status(
+                f"Внимание: PayDay не изменился, всё ещё {minutes} мин")
+
+    def _close_payday_menu(self, game: WindowInfo) -> bool:
+        # Always close at least once: F2 overlays can leave the HUD visible
+        # underneath, so the HUD probe alone cannot prove the menu is gone.
+        self._press(VK_ESCAPE)
+        if self.stop_event.wait(self._jitter(0.5)):
+            return False
+        for _ in range(2):
+            if self._is_in_world(game):
+                return True
+            self._press(VK_ESCAPE)
+            if self.stop_event.wait(self._jitter(0.5)):
+                return False
+        return self._is_in_world(game)
+
+    def _jitter(self, seconds: float) -> float:
+        ratio = self.config.timing_jitter_ratio
+        return random.uniform(
+            max(0.05, seconds * (1.0 - ratio)),
+            max(0.05, seconds * (1.0 + ratio)),
+        )
 
     def _wait_background(self) -> bool:
         delay = random.uniform(
@@ -798,6 +1092,23 @@ class AntiAfkEngine:
                 return False
             self.stop_event.wait(min(0.5, deadline - time.monotonic()))
         return False
+
+    def _wait_for_restricted_interface(self) -> None:
+        self.marketplace_failure_streak += 1
+        if self.marketplace_failure_streak < 3:
+            delay = 3.0
+            message = (
+                "Маркетплейс не открылся; повторю попытку через 3 с")
+        else:
+            delay = random.uniform(
+                self.config.restricted_retry_min_seconds,
+                self.config.restricted_retry_max_seconds,
+            )
+            message = (
+                "Маркетплейс временно недоступен; "
+                f"повторю через {delay:.0f} с без остановки")
+        self._set_state(EngineState.LOADING, message)
+        self.stop_event.wait(delay)
 
     def diagnostic_snapshot(self) -> dict[str, object]:
         result: dict[str, object] = {
@@ -834,32 +1145,74 @@ class AntiAfkEngine:
         result["probe_colors_rgb"] = colors
         return result
 
-    def _turn_sequence(self, gap: float) -> None:
-        for key in (VK_A, VK_S, VK_C):
-            self._hold(key, random.uniform(
-                self.config.turn_min_seconds, self.config.turn_max_seconds))
-            if key != VK_C and self.stop_event.wait(
-                    max(0.1, random.uniform(gap - 0.5, gap + 0.5))):
-                return
+    def _walk_sequence(self) -> bool:
+        for pass_number, gap_mean in enumerate((5.0, 4.0), start=1):
+            walk_seconds = random.uniform(
+                self.config.walk_min_seconds, self.config.walk_max_seconds)
+            self.status(
+                f"Ходьба {pass_number}/2: W на {walk_seconds:.2f} с")
+            self._hold(VK_W, walk_seconds)
+            if self.stop_event.wait(self._jitter(0.2)):
+                return False
+            if not self._turn_sequence(gap_mean):
+                return False
+        return not self.stop_event.wait(self._jitter(0.5))
 
-    def _recover_marketplace(self, game: WindowInfo) -> None:
+    def _turn_sequence(self, gap_mean: float) -> bool:
+        durations = [
+            random.uniform(
+                self.config.turn_min_seconds, self.config.turn_max_seconds)
+            for _ in MOVEMENT_KEYS[1:]
+        ]
+        gaps = [
+            random.uniform(
+                max(0.01, gap_mean - 0.5), gap_mean + 0.5)
+            for _ in range(2)
+        ]
+        trailing_pause = random.uniform(
+            self.config.turn_min_seconds, self.config.turn_max_seconds)
+        self.status(
+            "Движение: "
+            f"A {durations[0]:.2f} с → {gaps[0]:.2f} с → "
+            f"S {durations[1]:.2f} с → {gaps[1]:.2f} с → "
+            f"C {durations[2]:.2f} с")
+
+        for index, key in enumerate(MOVEMENT_KEYS[1:]):
+            self._hold(key, durations[index])
+            if self.stop_event.is_set():
+                return False
+            pause = gaps[index] if index < len(gaps) else trailing_pause
+            if self.stop_event.wait(pause):
+                return False
+        return True
+
+    def _recover_marketplace(self, game: WindowInfo) -> bool:
+        if self._is_marketplace(game):
+            return True
         if self.stop_event.is_set() or not self.controller.focus(game.handle):
-            return
-        self.stop_event.wait(0.35)
-        self.status("Открываю планшет и маркетплейс")
-        self._press(VK_DOWN)
-        if self.stop_event.wait(self.config.tablet_open_seconds):
-            return
+            return False
+        self.stop_event.wait(self._jitter(0.35))
+        self.status("Открываю планшет (Insert) и маркетплейс")
+        self._press(TABLET_VIRTUAL_KEY)
+        if self.stop_event.wait(self._jitter(self.config.tablet_open_seconds)):
+            return False
         self.controller.click_client(
             game.handle,
             *self.profile.point("screen_center", game.width, game.height))
-        if self.stop_event.wait(1.0):
-            return
+        if self.stop_event.wait(self._jitter(1.0)):
+            return False
         self.controller.click_client(
             game.handle,
             *self.profile.point("marketplace_icon", game.width, game.height))
-        self.stop_event.wait(self.config.marketplace_open_seconds)
+        if self.stop_event.wait(self._jitter(
+                self.config.marketplace_open_seconds)):
+            return False
         self._close_warning(game)
+        opened = self._is_marketplace(game)
+        if not opened:
+            logging.warning(
+                "Marketplace did not open after Insert and icon click")
+        return opened
 
     def _close_warning(self, game: WindowInfo) -> None:
         start = self.profile.point("warning_probe_start", game.width, game.height)
@@ -874,7 +1227,7 @@ class AntiAfkEngine:
                         game.handle,
                         *self.profile.point(
                             "warning_close", game.width, game.height))
-                    self.stop_event.wait(1.0)
+                    self.stop_event.wait(self._jitter(1.0))
                     return
 
     def _auto_login(self, game: WindowInfo) -> None:
@@ -918,16 +1271,66 @@ class AntiAfkEngine:
                 return True
             centers = self._find_spawn_centers(game)
             if centers:
-                choice, label = self._choose_spawn(game, centers)
-                self.status(
-                    f"Выбираю spawn {choice + 1} из {len(centers)}"
-                    + (f" ({label})" if label else ""))
-                self.controller.click_client(
-                    game.handle, centers[choice],
-                    self.profile.point("spawn_center", game.width, game.height)[1])
-                self.stop_event.wait(4)
+                self._select_spawn_choice(game, centers)
                 return True
             self.stop_event.wait(0.5)
+        return False
+
+    def _select_spawn_choice(
+            self, game: WindowInfo, centers: list[int]) -> bool:
+        """Click a spawn and verify that the spawn bar actually disappears."""
+        DIAGNOSTICS_DIR.mkdir(exist_ok=True)
+        screenshot = DIAGNOSTICS_DIR / "spawn-selection-latest.bmp"
+        try:
+            self.controller.capture_client(game, screenshot)
+            self.latest_screenshot = screenshot
+        except (OSError, ValueError):
+            logging.debug("Could not capture spawn selection", exc_info=True)
+
+        current_centers = centers
+        row_y = self.profile.point("spawn_center", game.width, game.height)[1]
+        for attempt in range(1, 4):
+            choice, label = self._choose_spawn(game, current_centers)
+            self.status(
+                f"Выбираю spawn {choice + 1} из {len(current_centers)}"
+                + (f" ({label})" if label else "")
+                + f", попытка {attempt}/3")
+            if not self.controller.focus(game.handle):
+                return False
+            self.controller.click_client(
+                game.handle, current_centers[choice], row_y)
+
+            # A successful selection removes the whole spawn bar. Do not
+            # report success merely because four seconds elapsed.
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline and not self.stop_event.is_set():
+                if self._is_in_world(game):
+                    self.status("Spawn подтверждён: персонаж в игровом мире")
+                    return True
+                if not self._find_spawn_centers(game):
+                    self.status("Spawn принят, ожидаю загрузку игрового мира")
+                    world_deadline = time.monotonic() + 30.0
+                    while (time.monotonic() < world_deadline
+                           and not self.stop_event.is_set()):
+                        if self._is_in_world(game):
+                            self.status(
+                                "Spawn подтверждён: персонаж в игровом мире")
+                            return True
+                        self.stop_event.wait(1.0)
+                    logging.warning(
+                        "Spawn bar disappeared but world HUD was not detected")
+                    return False
+                self.stop_event.wait(1.0)
+
+            current_centers = self._find_spawn_centers(game)
+            if not current_centers:
+                return self._is_in_world(game)
+            logging.warning(
+                "Spawn click was not accepted (attempt %s/3)", attempt)
+
+        self.status(
+            "Spawn не подтвердился после трёх кликов; продолжу распознавание "
+            "без слепого входа")
         return False
 
     def _choose_spawn(
@@ -1067,7 +1470,8 @@ class GuidedLearning:
                 f"Наведите курсор на подтверждение персонажа {character}"),
             LearningStep("spawn_center", "Наведите курсор на центр ряда точек появления"),
             LearningStep(
-                "hud_probe", "После появления в мире наведите курсор на цветной HUD-индикатор",
+                "hud_probe", "После появления в мире наведите курсор на белую часть "
+                "логотипа Majestic справа вверху",
                 color_name="hud"),
             LearningStep("screen_center", "Откройте планшет и наведите курсор в его центр"),
             LearningStep("marketplace_icon", "Наведите курсор на иконку маркетплейса"),
@@ -1140,15 +1544,117 @@ class GuidedLearning:
 class Application:
     def __init__(self) -> None:
         import tkinter as tk
-        from tkinter import messagebox, simpledialog, ttk
+        from tkinter import filedialog, messagebox, simpledialog, ttk
 
         self.tk = tk
+        self.ttk = ttk
         self.messagebox = messagebox
+        self.filedialog = filedialog
         self.simpledialog = simpledialog
         self.root = tk.Tk()
-        self.root.title(APP_NAME)
-        self.root.geometry("500x370")
+        self.root.title(f"{APP_NAME} · Production")
+        window_width, window_height = 700, 560
+        screen_width = self.root.winfo_screenwidth()
+        screen_height = self.root.winfo_screenheight()
+        position_x = max(0, (screen_width - window_width) // 2)
+        position_y = max(0, (screen_height - window_height) // 2)
+        self.root.geometry(
+            f"{window_width}x{window_height}+{position_x}+{position_y}")
         self.root.resizable(False, False)
+        self.root.configure(background="#0b0f15")
+
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except self.tk.TclError:
+            pass
+        style.configure("App.TFrame", background="#0b0f15")
+        style.configure("Card.TFrame", background="#141a23")
+        style.configure(
+            "Title.TLabel", background="#0b0f15", foreground="#f5f7fb",
+            font=("Segoe UI", 20, "bold"))
+        style.configure(
+            "Subtitle.TLabel", background="#0b0f15", foreground="#8e99a8",
+            font=("Segoe UI", 10))
+        style.configure(
+            "Eyebrow.TLabel", background="#141a23", foreground="#e72b5b",
+            font=("Segoe UI Semibold", 9))
+        style.configure(
+            "Status.TLabel", background="#141a23", foreground="#f5f7fb",
+            font=("Segoe UI Semibold", 12))
+        style.configure(
+            "Muted.TLabel", background="#141a23", foreground="#8e99a8",
+            font=("Segoe UI", 9))
+        style.configure(
+            "Section.TLabel", background="#0b0f15", foreground="#cbd2dc",
+            font=("Segoe UI Semibold", 10))
+        style.configure(
+            "Footer.TLabel", background="#0b0f15", foreground="#667180",
+            font=("Segoe UI", 8))
+        style.configure(
+            "Accent.TButton", background="#e51f55", foreground="#ffffff",
+            borderwidth=0, focusthickness=0, padding=(18, 11),
+            font=("Segoe UI Semibold", 10))
+        style.map(
+            "Accent.TButton",
+            background=[("active", "#f03668"), ("disabled", "#552536")],
+            foreground=[("disabled", "#9b7581")])
+        style.configure(
+            "Danger.TButton", background="#2a2029", foreground="#ff7998",
+            borderwidth=0, focusthickness=0, padding=(18, 11),
+            font=("Segoe UI Semibold", 10))
+        style.map(
+            "Danger.TButton",
+            background=[("active", "#3a2733"), ("disabled", "#1b1920")],
+            foreground=[("disabled", "#725764")])
+        style.configure(
+            "Secondary.TButton", background="#1c2430", foreground="#dce2eb",
+            borderwidth=0, focusthickness=0, padding=(13, 9),
+            font=("Segoe UI", 9))
+        style.map(
+            "Secondary.TButton",
+            background=[("active", "#273241"), ("pressed", "#303c4d")])
+        style.configure(
+            "TNotebook", background="#0b0f15", borderwidth=0,
+            bordercolor="#2a3442", lightcolor="#2a3442",
+            darkcolor="#2a3442", tabmargins=(0, 0, 0, 0))
+        style.configure(
+            "TNotebook.Tab", background="#141a23", foreground="#8e99a8",
+            borderwidth=0, padding=(12, 8), font=("Segoe UI", 9),
+            bordercolor="#141a23", lightcolor="#141a23",
+            darkcolor="#141a23")
+        style.map(
+            "TNotebook.Tab",
+            background=[("selected", "#e51f55"), ("active", "#202936")],
+            foreground=[("selected", "#ffffff")])
+        style.configure(
+            "Settings.TLabel", background="#141a23", foreground="#cbd2dc",
+            font=("Segoe UI", 9))
+        style.configure(
+            "Settings.TCheckbutton", background="#141a23",
+            foreground="#dce2eb", font=("Segoe UI", 9))
+        style.map(
+            "Settings.TCheckbutton",
+            background=[("active", "#141a23")],
+            foreground=[("disabled", "#697382")])
+        style.configure(
+            "TEntry", fieldbackground="#0f141b", foreground="#f5f7fb",
+            insertcolor="#f5f7fb", bordercolor="#2a3442",
+            lightcolor="#2a3442", darkcolor="#2a3442",
+            selectbackground="#e51f55", selectforeground="#ffffff",
+            padding=7)
+        style.configure(
+            "TCombobox", fieldbackground="#0f141b", foreground="#f5f7fb",
+            arrowcolor="#e51f55", bordercolor="#2a3442",
+            lightcolor="#2a3442", darkcolor="#2a3442",
+            selectbackground="#e51f55", selectforeground="#ffffff",
+            padding=6)
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", "#0f141b")],
+            foreground=[("readonly", "#f5f7fb")],
+            selectbackground=[("readonly", "#0f141b")],
+            selectforeground=[("readonly", "#f5f7fb")])
         self.status_var = tk.StringVar(value="Готово")
         self.telegram_var = tk.StringVar(value="Telegram отключён")
         self.learning_var = tk.StringVar(value="")
@@ -1158,6 +1664,7 @@ class Application:
         self.pending_spawn_label = ""
         self.tray_icon: object | None = None
         self.log_window: object | None = None
+        self.settings_window: object | None = None
         self.exiting = False
         self.config = Config.load()
         telegram_token = (
@@ -1174,47 +1681,110 @@ class Application:
             },
         )
 
-        frame = ttk.Frame(self.root, padding=20)
-        frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text=APP_NAME, font=("Segoe UI", 17, "bold")).pack(anchor="w")
+        shell = ttk.Frame(self.root, padding=(28, 24), style="App.TFrame")
+        shell.pack(fill="both", expand=True)
+
+        header = ttk.Frame(shell, style="App.TFrame")
+        header.pack(fill="x")
+        tk.Label(
+            header, text="AF", width=3, height=1,
+            background="#e51f55", foreground="#ffffff",
+            font=("Segoe UI Black", 15), padx=4, pady=7,
+        ).pack(side="left", padx=(0, 14))
+        header_text = ttk.Frame(header, style="App.TFrame")
+        header_text.pack(side="left", fill="x", expand=True)
         ttk.Label(
-            frame,
-            text="Majestic RP · полноэкранный в окне · любые пропорции экрана",
-            wraplength=460,
-        ).pack(anchor="w", pady=(4, 18))
-        ttk.Label(frame, textvariable=self.status_var, wraplength=460).pack(anchor="w")
+            header_text, text="AntiAFK Production", style="Title.TLabel",
+        ).pack(anchor="w")
         ttk.Label(
-            frame, textvariable=self.telegram_var, wraplength=460,
-            foreground="#555555",
-        ).pack(anchor="w", pady=(10, 0))
+            header_text,
+            text="Majestic RP  •  безопасная автоматизация с контролем состояния",
+            style="Subtitle.TLabel",
+        ).pack(anchor="w", pady=(2, 0))
+        tk.Label(
+            header, text="PRODUCTION", background="#24151d",
+            foreground="#ff668b", font=("Segoe UI Semibold", 8),
+            padx=10, pady=5,
+        ).pack(side="right", anchor="n", pady=(4, 0))
+
+        status_card = ttk.Frame(
+            shell, padding=(20, 16), style="Card.TFrame")
+        status_card.pack(fill="x", pady=(22, 16))
+        status_heading = ttk.Frame(status_card, style="Card.TFrame")
+        status_heading.pack(fill="x")
+        tk.Label(
+            status_heading, text="●", background="#141a23",
+            foreground="#42d392", font=("Segoe UI", 12),
+        ).pack(side="left", padx=(0, 8))
         ttk.Label(
-            frame, textvariable=self.learning_var, wraplength=460,
-            foreground="#7a3e00",
-        ).pack(anchor="w", pady=(6, 0))
-        buttons = ttk.Frame(frame)
-        buttons.pack(fill="x", pady=(20, 0))
-        self.start_button = ttk.Button(buttons, text="Запустить", command=self.start)
-        self.start_button.pack(side="left")
-        self.stop_button = ttk.Button(
-            buttons, text="Остановить", command=self.stop, state="disabled")
-        self.stop_button.pack(side="left", padx=8)
-        ttk.Button(buttons, text="Настройки", command=self.open_config).pack(side="right")
-        advanced = ttk.Frame(frame)
-        advanced.pack(fill="x", pady=(10, 0))
-        ttk.Button(
-            advanced, text="Обучение маршрута", command=self.start_learning,
+            status_heading, text="СОСТОЯНИЕ СИСТЕМЫ", style="Eyebrow.TLabel",
         ).pack(side="left")
+        ttk.Label(
+            status_card, textvariable=self.status_var, wraplength=610,
+            style="Status.TLabel",
+        ).pack(anchor="w", pady=(9, 0))
+        ttk.Label(
+            status_card, textvariable=self.telegram_var, wraplength=610,
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(8, 0))
+        ttk.Label(
+            status_card, textvariable=self.learning_var, wraplength=610,
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(4, 0))
+
+        ttk.Label(
+            shell, text="УПРАВЛЕНИЕ", style="Section.TLabel",
+        ).pack(anchor="w", pady=(0, 8))
+        actions = ttk.Frame(shell, style="App.TFrame")
+        actions.pack(fill="x")
+        actions.columnconfigure(0, weight=2)
+        actions.columnconfigure(1, weight=1)
+        actions.columnconfigure(2, weight=1)
+        self.start_button = ttk.Button(
+            actions, text="▶  Запустить AntiAFK", command=self.start,
+            style="Accent.TButton")
+        self.start_button.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self.stop_button = ttk.Button(
+            actions, text="■  Остановить", command=self.stop,
+            state="disabled", style="Danger.TButton")
+        self.stop_button.grid(row=0, column=1, sticky="ew", padx=4)
         ttk.Button(
-            advanced, text="Обучить spawn", command=self.start_spawn_training,
-        ).pack(side="left", padx=8)
-        ttk.Button(
-            advanced, text="Профиль", command=self.open_profile,
-        ).pack(side="right")
-        ttk.Button(
-            advanced, text="Telegram", command=self.show_telegram,
-        ).pack(side="right", padx=8)
-        ttk.Button(
-            advanced, text="Лог", command=self.show_log,
+            actions, text="⚙  Настройки", command=self.open_config,
+            style="Secondary.TButton",
+        ).grid(row=0, column=2, sticky="ew", padx=(8, 0))
+
+        ttk.Label(
+            shell, text="ИНСТРУМЕНТЫ", style="Section.TLabel",
+        ).pack(anchor="w", pady=(20, 8))
+        tools = ttk.Frame(shell, style="App.TFrame")
+        tools.pack(fill="x")
+        for column in range(5):
+            tools.columnconfigure(column, weight=1)
+        tool_buttons = (
+            ("Маршрут", self.start_learning),
+            ("Spawn", self.start_spawn_training),
+            ("Живой лог", self.show_log),
+            ("Telegram", self.show_telegram),
+            ("UI-профиль", self.open_profile),
+        )
+        for column, (label, command) in enumerate(tool_buttons):
+            ttk.Button(
+                tools, text=label, command=command,
+                style="Secondary.TButton",
+            ).grid(
+                row=0, column=column, sticky="ew",
+                padx=(0 if column == 0 else 4, 0 if column == 4 else 4),
+            )
+
+        footer = ttk.Frame(shell, style="App.TFrame")
+        footer.pack(fill="x", side="bottom", pady=(18, 0))
+        ttk.Label(
+            footer,
+            text="F12 — аварийная остановка  •  Крестик полностью завершает приложение",
+            style="Footer.TLabel",
+        ).pack(side="left")
+        ttk.Label(
+            footer, text="v0.1 Production", style="Footer.TLabel",
         ).pack(side="right")
         self.root.protocol("WM_DELETE_WINDOW", self.on_window_close)
         self.telegram.start()
@@ -1227,6 +1797,10 @@ class Application:
             return
         try:
             config = Config.load()
+            config = self.ensure_launcher_path(config)
+            if config is None:
+                self.set_status("Запуск отменён: не выбран Majestic Launcher.exe")
+                return
             self.engine = AntiAfkEngine(config, self.set_status)
         except Exception as error:
             self.messagebox.showerror(APP_NAME, str(error))
@@ -1235,6 +1809,45 @@ class Application:
         self.stop_button.configure(state="normal")
         self.thread = threading.Thread(target=self._run_engine, daemon=True)
         self.thread.start()
+
+    def ensure_launcher_path(self, config: Config) -> Config | None:
+        found = discover_launcher_path(config.launcher_path)
+        if found is not None:
+            if str(found) != config.launcher_path:
+                config = replace(config, launcher_path=str(found))
+                config.save()
+                self.config = config
+                self.set_status(f"Лаунчер найден автоматически: {found}")
+            return config
+
+        self.messagebox.showwarning(
+            "Majestic Launcher",
+            "Сохранённый путь к лаунчеру отсутствует или неверен, а "
+            "автоматический поиск не нашёл Majestic Launcher.exe.\n\n"
+            "Укажите правильный файл лаунчера.",
+        )
+        while True:
+            selected = self.filedialog.askopenfilename(
+                title="Выберите Majestic Launcher.exe",
+                filetypes=(
+                    ("Majestic Launcher", "Majestic Launcher.exe"),
+                    ("Приложения", "*.exe"),
+                ),
+            )
+            if not selected:
+                return None
+            path = Path(selected)
+            if is_launcher_executable(path):
+                resolved = path.resolve()
+                config = replace(config, launcher_path=str(resolved))
+                config.save()
+                self.config = config
+                self.set_status(f"Путь к лаунчеру сохранён: {resolved}")
+                return config
+            self.messagebox.showerror(
+                "Неверный файл",
+                "Нужно выбрать именно Majestic Launcher.exe.",
+            )
 
     def _run_engine(self) -> None:
         assert self.engine is not None
@@ -1301,8 +1914,8 @@ class Application:
         if not self.config.telegram_enabled:
             self.messagebox.showinfo(
                 "Telegram",
-                "Telegram отключён. Укажите telegram_token и установите "
-                "telegram_enabled=true в config.json, затем перезапустите программу.")
+                "Telegram отключён. Откройте «Настройки → Telegram», включите "
+                "интеграцию, вставьте токен и перезапустите приложение.")
             return
         if self.telegram.is_paired:
             reset = self.messagebox.askyesno(
@@ -1361,10 +1974,296 @@ class Application:
             except Exception:
                 logging.debug("Could not update tray title", exc_info=True)
 
-    @staticmethod
-    def open_config() -> None:
-        Config.load()
-        os.startfile(CONFIG_PATH)  # type: ignore[attr-defined]
+    def open_config(self) -> None:
+        if self.settings_window is not None:
+            try:
+                self.settings_window.deiconify()  # type: ignore[attr-defined]
+                self.settings_window.lift()  # type: ignore[attr-defined]
+                return
+            except self.tk.TclError:
+                self.settings_window = None
+
+        try:
+            config = Config.load()
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            self.messagebox.showerror("Настройки", str(error))
+            return
+
+        window = self.tk.Toplevel(self.root)
+        self.settings_window = window
+        window.title("Настройки AntiAFK Production")
+        width, height = 800, min(740, self.root.winfo_screenheight() - 70)
+        x = max(0, self.root.winfo_x() + (self.root.winfo_width() - width) // 2)
+        y = max(0, self.root.winfo_y() + (self.root.winfo_height() - height) // 2)
+        window.geometry(f"{width}x{height}+{x}+{y}")
+        window.resizable(False, False)
+        window.configure(background="#0b0f15")
+        window.transient(self.root)
+
+        shell = self.ttk.Frame(
+            window, padding=(28, 22), style="App.TFrame")
+        shell.pack(fill="both", expand=True)
+
+        header = self.ttk.Frame(shell, style="App.TFrame")
+        header.pack(fill="x")
+        self.tk.Label(
+            header, text="AF", width=3, height=1,
+            background="#e51f55", foreground="#ffffff",
+            font=("Segoe UI Black", 15), padx=4, pady=7,
+        ).pack(side="left", padx=(0, 14))
+        header_text = self.ttk.Frame(header, style="App.TFrame")
+        header_text.pack(side="left", fill="x", expand=True)
+        self.ttk.Label(
+            header_text, text="Настройки AntiAFK", style="Title.TLabel",
+        ).pack(anchor="w")
+        self.ttk.Label(
+            header_text, text="Единая конфигурация Production-версии",
+            style="Subtitle.TLabel",
+        ).pack(anchor="w", pady=(2, 0))
+        self.tk.Label(
+            header, text="PRODUCTION", background="#24151d",
+            foreground="#ff668b", font=("Segoe UI Semibold", 8),
+            padx=10, pady=5,
+        ).pack(side="right", anchor="n", pady=(4, 0))
+
+        info_card = self.ttk.Frame(
+            shell, padding=(16, 11), style="Card.TFrame")
+        info_card.pack(fill="x", pady=(18, 14))
+        self.ttk.Label(
+            info_card,
+            text=("Все параметры меняются здесь и сохраняются локально. "
+                  "Ручное редактирование файлов не требуется."),
+            style="Muted.TLabel",
+        ).pack(anchor="w")
+
+        # A fixed client height keeps the tallest tab from pushing the shared
+        # header and action bar outside the window on smaller displays.
+        notebook = self.ttk.Notebook(shell, height=445)
+        notebook.pack(fill="both", expand=True)
+        variables: dict[str, object] = {}
+
+        tabs: dict[str, tuple[tuple[str, str], ...]] = {
+            "Основные": (
+                ("window_title", "Заголовок окна игры"),
+                ("launcher_path", "Путь к Majestic Launcher"),
+                ("launcher_title", "Заголовок окна лаунчера"),
+                ("auto_login", "Автоматический вход"),
+                ("character_slot", "Слот персонажа (1–3)"),
+                ("spawn_index", "Spawn слева (0 — первый)"),
+                ("spawn_priority", "Приоритет spawn через запятую"),
+                ("spawn_template_path", "Файл шаблонов spawn"),
+                ("spawn_match_threshold", "Порог совпадения spawn"),
+            ),
+            "Тайминги": (
+                ("cycle_min_seconds", "Цикл: минимум, сек"),
+                ("cycle_max_seconds", "Цикл: максимум, сек"),
+                ("walk_min_seconds", "Ходьба W: минимум, сек"),
+                ("walk_max_seconds", "Ходьба W: максимум, сек"),
+                ("turn_min_seconds", "Короткое нажатие: минимум, сек"),
+                ("turn_max_seconds", "Короткое нажатие: максимум, сек"),
+                ("background_min_seconds", "Просмотр: минимум, сек"),
+                ("background_max_seconds", "Просмотр: максимум, сек"),
+                ("tablet_open_seconds", "Ожидание планшета, сек"),
+                ("marketplace_open_seconds", "Ожидание маркетплейса, сек"),
+                ("timing_jitter_ratio", "Случайный разброс (0–0.5)"),
+                ("restricted_retry_min_seconds", "Повтор интерфейса: минимум, сек"),
+                ("restricted_retry_max_seconds", "Повтор интерфейса: максимум, сек"),
+            ),
+            "Контроль": (
+                ("payday_check_enabled", "Проверять PayDay"),
+                ("payday_check_interval_seconds", "Интервал PayDay, сек"),
+                ("payday_menu_open_seconds", "Ожидание меню F2, сек"),
+                ("unknown_state_timeout_seconds", "Таймаут неизвестного экрана, сек"),
+                ("diagnostic_capture_interval_seconds", "Интервал снимков, сек"),
+                ("emergency_hotkey_enabled", "Аварийная остановка F12"),
+            ),
+            "Интерфейс": (
+                ("accept_any_aspect_ratio", "Разрешить любые пропорции"),
+                ("aspect_tolerance", "Допуск пропорций"),
+                ("require_borderless_fullscreen", "Требовать полноэкранный в окне"),
+                ("minimize_to_tray", "Показывать значок в трее"),
+                ("ui_profile_mode", "Режим UI-профиля"),
+                ("ui_profile_path", "Путь к UI-профилю"),
+            ),
+            "Telegram": (
+                ("telegram_enabled", "Включить Telegram"),
+                ("telegram_token", "Токен Telegram-бота"),
+            ),
+        }
+
+        browse_fields = {
+            "launcher_path": "launcher",
+            "ui_profile_path": "json",
+            "spawn_template_path": "json",
+        }
+
+        def display_value(name: str, value: object) -> str:
+            if name == "spawn_priority":
+                return ", ".join(value or [])  # type: ignore[arg-type]
+            return str(value)
+
+        for tab_name, entries in tabs.items():
+            tab = self.ttk.Frame(
+                notebook, padding=(18, 14), style="Card.TFrame")
+            notebook.add(tab, text=tab_name)
+
+            if tab_name == "Тайминги":
+                # The timing section is intentionally two-column: every
+                # setting stays visible without scrolling or clipping.
+                tab.columnconfigure(0, weight=1)
+                tab.columnconfigure(1, weight=1)
+                split_at = (len(entries) + 1) // 2
+                for index, (name, label) in enumerate(entries):
+                    column = index // split_at
+                    row = index % split_at
+                    field = self.ttk.Frame(tab, style="Card.TFrame")
+                    field.grid(
+                        row=row, column=column, sticky="ew",
+                        padx=(0, 12) if column == 0 else (12, 0),
+                        pady=(0, 7))
+                    self.ttk.Label(
+                        field, text=label, style="Settings.TLabel",
+                    ).pack(anchor="w", pady=(0, 3))
+                    variable = self.tk.StringVar(
+                        value=display_value(name, getattr(config, name)))
+                    self.ttk.Entry(
+                        field, textvariable=variable,
+                    ).pack(fill="x")
+                    variables[name] = variable
+                continue
+
+            tab.columnconfigure(1, weight=1)
+            for row, (name, label) in enumerate(entries):
+                current = getattr(config, name)
+                self.ttk.Label(
+                    tab, text=label, style="Settings.TLabel",
+                ).grid(row=row, column=0, sticky="w", padx=(0, 16), pady=3)
+                if isinstance(current, bool):
+                    variable = self.tk.BooleanVar(value=current)
+                    control = self.ttk.Checkbutton(
+                        tab, variable=variable, style="Settings.TCheckbutton")
+                    control.grid(row=row, column=1, sticky="w", pady=3)
+                else:
+                    variable = self.tk.StringVar(
+                        value=display_value(name, current))
+                    if name in ("character_slot", "ui_profile_mode"):
+                        values = (
+                            ("1", "2", "3") if name == "character_slot"
+                            else ("builtin", "custom", "verify"))
+                        control = self.ttk.Combobox(
+                            tab, textvariable=variable, values=values,
+                            state="readonly", width=34)
+                    else:
+                        control = self.ttk.Entry(
+                            tab, textvariable=variable, width=38,
+                            show="•" if name == "telegram_token" else "")
+                    control.grid(row=row, column=1, sticky="ew", pady=3)
+                    if name in browse_fields:
+                        def browse(
+                                field_name: str = name,
+                                kind: str = browse_fields[name]) -> None:
+                            if kind == "launcher":
+                                chosen = self.filedialog.askopenfilename(
+                                    parent=window,
+                                    title="Выберите Majestic Launcher.exe",
+                                    filetypes=(("Majestic Launcher", "*.exe"),))
+                                if chosen and not is_launcher_executable(Path(chosen)):
+                                    self.messagebox.showerror(
+                                        "Неверный файл",
+                                        "Нужно выбрать Majestic Launcher.exe.",
+                                        parent=window)
+                                    return
+                            else:
+                                chosen = self.filedialog.askopenfilename(
+                                    parent=window, title="Выберите JSON-файл",
+                                    filetypes=(("JSON", "*.json"),))
+                            if chosen:
+                                variable_for_field = variables.get(field_name)
+                                if variable_for_field is not None:
+                                    variable_for_field.set(chosen)  # type: ignore[attr-defined]
+                        self.ttk.Button(
+                            tab, text="Обзор", command=browse,
+                            style="Secondary.TButton",
+                        ).grid(row=row, column=2, padx=(10, 0), pady=2)
+                variables[name] = variable
+
+        protection = self.ttk.Frame(
+            notebook, padding=(18, 14), style="Card.TFrame")
+        notebook.add(protection, text="Защита")
+        self.ttk.Label(
+            protection,
+            text=("Защитные датчики (JSON-массив). Пустое поле отключает "
+                  "пользовательские датчики."),
+            style="Settings.TLabel",
+        ).pack(anchor="w", pady=(0, 8))
+        safety_text = self.tk.Text(
+            protection, height=18, wrap="word", undo=True,
+            background="#0f141b", foreground="#e3e8ef",
+            insertbackground="#ffffff", relief="flat",
+            selectbackground="#e51f55", selectforeground="#ffffff",
+            font=("Consolas", 9), padx=10, pady=10)
+        safety_text.pack(fill="both", expand=True)
+        if config.safety_probes:
+            safety_text.insert(
+                "1.0", json.dumps(
+                    config.safety_probes, ensure_ascii=False, indent=2))
+
+        def close_window() -> None:
+            self.settings_window = None
+            window.destroy()
+
+        def save_settings() -> None:
+            raw = config.as_dict()
+            try:
+                for name, variable in variables.items():
+                    current = raw[name]
+                    value = variable.get()  # type: ignore[attr-defined]
+                    if name == "spawn_priority":
+                        parsed = [
+                            item.strip() for item in str(value).split(",")
+                            if item.strip()]
+                        raw[name] = parsed or None
+                    elif isinstance(current, bool):
+                        raw[name] = bool(value)
+                    elif isinstance(current, int):
+                        raw[name] = int(str(value).strip())
+                    elif isinstance(current, float):
+                        raw[name] = float(str(value).strip().replace(",", "."))
+                    else:
+                        raw[name] = str(value).strip()
+                safety_value = safety_text.get("1.0", "end").strip()
+                raw["safety_probes"] = (
+                    json.loads(safety_value) if safety_value else None)
+                updated = Config(**raw)
+                updated.validate()
+                updated.save()
+            except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+                self.messagebox.showerror(
+                    "Ошибка настроек", str(error), parent=window)
+                return
+            self.config = updated
+            self.set_status(
+                "Настройки сохранены; применятся при следующем запуске AntiAFK")
+            self.messagebox.showinfo(
+                "Настройки сохранены",
+                "Параметры сохранены. Остановите и снова запустите AntiAFK, "
+                "чтобы применить их. Для изменения Telegram перезапустите "
+                "приложение.",
+                parent=window)
+            close_window()
+
+        buttons = self.ttk.Frame(shell, style="App.TFrame")
+        buttons.pack(fill="x", side="bottom", pady=(14, 0), before=notebook)
+        self.ttk.Button(
+            buttons, text="Отмена", command=close_window,
+            style="Secondary.TButton",
+        ).pack(side="right")
+        self.ttk.Button(
+            buttons, text="Сохранить настройки", command=save_settings,
+            style="Accent.TButton",
+        ).pack(side="right", padx=(0, 10))
+        window.protocol("WM_DELETE_WINDOW", close_window)
+        window.grab_set()
 
     def open_profile(self) -> None:
         if not CUSTOM_PROFILE_PATH.exists():
@@ -1372,9 +2271,9 @@ class Application:
         os.startfile(CUSTOM_PROFILE_PATH)  # type: ignore[attr-defined]
         self.messagebox.showinfo(
             "Профиль интерфейса",
-            "Профиль открыт. После изменения укажите в config.json:\n"
-            '"ui_profile_path": "ui_profile.json"\n\n'
-            "Затем перезапустите программу.")
+            "Профиль открыт. После изменения нажмите «Настройки», на вкладке "
+            "«Интерфейс» выберите файл в поле «Путь к UI-профилю», установите "
+            "режим custom или verify и перезапустите программу.")
 
     def start_learning(self) -> None:
         if self.thread and self.thread.is_alive():
@@ -1511,18 +2410,18 @@ class Application:
         self.root.focus_force()
 
     def on_window_close(self) -> None:
-        if self.tray_icon is not None and not self.exiting:
-            self.root.withdraw()
-            return
         self.exit_app()
 
     def exit_app(self) -> None:
+        if self.exiting:
+            return
         self.exiting = True
         if self.tray_icon is not None:
             try:
                 self.tray_icon.stop()  # type: ignore[attr-defined]
             except Exception:
                 logging.debug("Could not stop tray", exc_info=True)
+            self.tray_icon = None
         self.close()
 
     def close(self) -> None:

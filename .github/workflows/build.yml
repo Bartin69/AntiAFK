@@ -24,7 +24,12 @@ jobs:
       - name: Build
         run: >-
           pyinstaller --onefile --windowed --name AntiAFK
-          --hidden-import pystray._win32 main.py
+          --hidden-import pystray._win32
+          --hidden-import winrt.windows.globalization
+          --hidden-import winrt.windows.graphics.imaging
+          --hidden-import winrt.windows.media.ocr
+          --hidden-import winrt.windows.storage
+          main.py
       - uses: actions/upload-artifact@v4
         with:
           name: AntiAFK-Windows
