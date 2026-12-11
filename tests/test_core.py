@@ -1,5 +1,6 @@
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ from unittest.mock import patch
 from antiafk.app import (
     AntiAfkEngine,
     Config,
+    EngineState,
     MOVEMENT_KEYS,
     TABLET_VIRTUAL_KEY,
     WindowInfo,
@@ -20,6 +22,7 @@ from antiafk.app import (
     is_pause_menu_pattern,
     is_shutdown_notice_pattern,
     discover_launcher_path,
+    format_duration,
     keyboard_input_flags,
     scale_point,
 )
@@ -41,6 +44,10 @@ class AspectRatioTests(unittest.TestCase):
     def test_scales_reference_coordinates_to_four_by_three(self) -> None:
         self.assertEqual(scale_point(960, 540, 1280, 960), (640, 480))
         self.assertEqual(scale_point(1920, 1080, 1280, 960), (1280, 960))
+
+    def test_formats_cycle_countdown_with_seconds(self) -> None:
+        self.assertEqual(format_duration(179), "2 мин 59 с")
+        self.assertEqual(format_duration(9.6), "10 с")
 
 
 class GameProcessTests(unittest.TestCase):
@@ -72,6 +79,36 @@ class PaydayMenuTests(unittest.TestCase):
 
     def test_rejects_ambiguous_chevron_pixels(self) -> None:
         self.assertIsNone(chevron_is_expanded((40, 40, 40), (45, 45, 45)))
+
+
+class EngineStatusTests(unittest.TestCase):
+    @staticmethod
+    def _engine() -> AntiAfkEngine:
+        engine = object.__new__(AntiAfkEngine)
+        engine.config = Config()
+        engine.state = EngineState.SLEEPING
+        engine.current_step = ""
+        engine.next_cycle_at = 165.0
+        engine.payday_status = "базовое значение: 47 мин"
+        engine.vitals_status = "здоровье 87, еда 78, вода 84"
+        engine.vitals_checked_at = 90.0
+        engine.last_error = ""
+        return engine
+
+    def test_snapshot_contains_live_cycle_countdown_and_vitals(self) -> None:
+        engine = self._engine()
+        with patch("antiafk.app.time.monotonic", return_value=100.0):
+            snapshot = engine.snapshot()
+        self.assertIn("До следующего цикла: 1 мин 05 с", snapshot)
+        self.assertIn("здоровье 87, еда 78, вода 84 (10 с назад)", snapshot)
+
+    def test_manual_payday_request_wakes_engine(self) -> None:
+        engine = self._engine()
+        engine.force_payday_event = threading.Event()
+        engine.force_cycle_event = threading.Event()
+        engine.request_payday_check()
+        self.assertTrue(engine.force_payday_event.is_set())
+        self.assertTrue(engine.force_cycle_event.is_set())
 
 
 class MapRecognitionTests(unittest.TestCase):

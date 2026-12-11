@@ -27,7 +27,10 @@ from .detection import (
 from .ocr import (
     OcrSnapshot,
     OcrUnavailable,
+    PlayerVitals,
+    find_text_center,
     parse_payday_snapshot,
+    parse_vitals_snapshot,
     recognize_image,
 )
 from .paths import (
@@ -98,6 +101,14 @@ def scale_point(x: int, y: int, width: int, height: int) -> tuple[int, int]:
     return round(x * width / 1920), round(y * height / 1080)
 
 
+def format_duration(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    minutes, remaining_seconds = divmod(total, 60)
+    if minutes:
+        return f"{minutes} мин {remaining_seconds:02d} с"
+    return f"{remaining_seconds} с"
+
+
 def is_game_process_executable(value: str) -> bool:
     """Return whether a process path/name belongs to the GTA game client."""
     executable = value.strip().replace("\\", "/").rsplit("/", 1)[-1].casefold()
@@ -125,6 +136,7 @@ if sys.platform == "win32":
 
     VK_ESCAPE = 0x1B
     VK_F2 = 0x71
+    VK_I = 0x49
     VK_F8 = 0x77
     VK_F9 = 0x78
     VK_F12 = 0x7B
@@ -513,7 +525,10 @@ class AntiAfkEngine:
         self.launcher_process_started = False
         self.launcher_login_sent = False
         self.force_cycle_event = threading.Event()
+        self.force_payday_event = threading.Event()
         self.state = EngineState.STOPPED
+        self.current_step = ""
+        self.next_cycle_at: float | None = None
         self.last_error = ""
         self.unknown_since: float | None = None
         self.last_diagnostic_capture = 0.0
@@ -522,6 +537,9 @@ class AntiAfkEngine:
         self.last_payday_minutes: int | None = None
         self.payday_status = "проверка ещё не выполнялась"
         self.payday_ocr_disabled = False
+        self.last_vitals = PlayerVitals()
+        self.vitals_checked_at: float | None = None
+        self.vitals_status = "ещё не проверялись"
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -531,10 +549,29 @@ class AntiAfkEngine:
     def force_cycle(self) -> None:
         self.force_cycle_event.set()
 
+    def request_payday_check(self) -> None:
+        self.force_payday_event.set()
+        # Wake the engine from its cycle countdown. The check itself runs in
+        # the engine thread, so Telegram/UI commands cannot race Win32 input.
+        self.force_cycle_event.set()
+
     def snapshot(self) -> str:
         message = f"Состояние: {self.state.value}"
-        if self.config.payday_check_enabled:
+        if self.state == EngineState.ACTIVE_CYCLE and self.current_step:
+            message += f"\nШаг цикла: {self.current_step}"
+        if self.state == EngineState.SLEEPING and self.next_cycle_at is not None:
+            message += (
+                "\nДо следующего цикла: "
+                f"{format_duration(self.next_cycle_at - time.monotonic())}")
+        if (self.config.payday_check_enabled
+                or self.payday_status != "проверка ещё не выполнялась"):
             message += f"\nПроверка PayDay: {self.payday_status}"
+        vitals = self.vitals_status
+        if self.vitals_checked_at is not None:
+            vitals += (
+                f" ({format_duration(time.monotonic() - self.vitals_checked_at)} "
+                "назад)")
+        message += f"\nЗдоровье / еда / вода: {vitals}"
         if self.last_error:
             message += f"\nПоследняя ошибка: {self.last_error}"
         return message
@@ -542,6 +579,11 @@ class AntiAfkEngine:
     def _set_state(self, state: EngineState, message: str) -> None:
         self.state = state
         self.status(message)
+
+    def _set_cycle_step(self, step: str) -> None:
+        self.next_cycle_at = None
+        self.current_step = step
+        self._set_state(EngineState.ACTIVE_CYCLE, f"Активный цикл: {step}")
 
     def run(self) -> None:
         self._set_state(EngineState.WAITING_GAME, "Ожидание окна игры")
@@ -862,9 +904,7 @@ class AntiAfkEngine:
 
         self.force_cycle_event.clear()
         previous = self.controller.foreground_window()
-        self._set_state(
-            EngineState.ACTIVE_CYCLE,
-            f"Активный цикл: {game.width}×{game.height}")
+        self._set_cycle_step("активация окна игры")
         if not self.controller.focus(game.handle):
             self.status("Windows не разрешила активировать игру")
             self.stop_event.wait(3)
@@ -873,12 +913,14 @@ class AntiAfkEngine:
         if self.stop_event.wait(self._jitter(0.8)):
             return
         try:
+            self._set_cycle_step("возврат из маркетплейса в игровой мир")
             if not self._return_to_world(game):
                 self.marketplace_ready = False
                 self.status(
                     "Не удалось вернуться из карты/меню в игровой мир")
                 return
             if self._payday_check_due():
+                self._set_cycle_step("проверка PayDay и показателей персонажа")
                 if not self._check_payday_health(game):
                     self.marketplace_ready = False
                     self.status(
@@ -886,6 +928,7 @@ class AntiAfkEngine:
                     return
             if not self._walk_sequence():
                 return
+            self._set_cycle_step("возврат в маркетплейс")
             self.marketplace_ready = self._recover_marketplace(game)
         finally:
             self.controller.release_all()
@@ -897,15 +940,24 @@ class AntiAfkEngine:
         self.marketplace_failure_streak = 0
         delay = random.uniform(
             self.config.cycle_min_seconds, self.config.cycle_max_seconds)
+        deadline = time.monotonic() + delay
+        self.next_cycle_at = deadline
+        self.current_step = ""
         self._set_state(
             EngineState.SLEEPING,
-            f"Следующий цикл через {delay / 60:.1f} мин")
-        deadline = time.monotonic() + delay
+            f"Ожидание следующего цикла: {format_duration(delay)}")
+        next_status_update = time.monotonic() + 10
         while not self.stop_event.is_set() and time.monotonic() < deadline:
             wait = max(0.0, min(1.0, deadline - time.monotonic()))
             if self.force_cycle_event.wait(wait):
                 self.force_cycle_event.clear()
                 break
+            if time.monotonic() >= next_status_update:
+                self.status(
+                    "Ожидание следующего цикла: "
+                    f"{format_duration(deadline - time.monotonic())}")
+                next_status_update = time.monotonic() + 10
+        self.next_cycle_at = None
 
     def _return_to_world(self, game: WindowInfo) -> bool:
         # Ad -> marketplace -> tablet -> world. Keep a short pause between
@@ -943,11 +995,10 @@ class AntiAfkEngine:
         return True
 
     def _payday_check_due(self) -> bool:
-        return (
-            self.config.payday_check_enabled
-            and not self.payday_ocr_disabled
-            and time.monotonic() >= self.next_payday_check_at
-        )
+        return (not self.payday_ocr_disabled and (
+            self.force_payday_event.is_set()
+            or (self.config.payday_check_enabled
+                and time.monotonic() >= self.next_payday_check_at)))
 
     def _schedule_next_payday_check(self) -> None:
         interval = self.config.payday_check_interval_seconds
@@ -957,7 +1008,9 @@ class AntiAfkEngine:
             time.monotonic() + random.uniform(interval * 0.8, interval * 1.2))
 
     def _check_payday_health(self, game: WindowInfo) -> bool:
-        self._schedule_next_payday_check()
+        self.force_payday_event.clear()
+        if self.config.payday_check_enabled:
+            self._schedule_next_payday_check()
         self.status("Проверяю работу AntiAFK по таймеру PayDay")
         menu_was_requested = False
         menu_closed = True
@@ -967,40 +1020,11 @@ class AntiAfkEngine:
                 return True
             if self.stop_event.wait(self._jitter(0.35)):
                 return False
-            self._press(VK_F2)
             menu_was_requested = True
-            if self.stop_event.wait(self._jitter(
-                    self.config.payday_menu_open_seconds)):
-                return False
-
-            self._capture_payday_screen(game, "payday-menu-latest.bmp")
-            expanded = self._payday_character_expanded(game)
-            if expanded is None:
-                raise ValueError(
-                    "меню F2 не открылось или стрелка «Персонаж» не распознана")
-            if not expanded:
-                self.status("Открываю F2 → Персонаж")
-                character_point = self.profile.point(
-                    "payday_character", game.width, game.height)
-                self.controller.click_client(game.handle, *character_point)
-                if self.stop_event.wait(self._jitter(1.0)):
-                    return False
-                if self._payday_character_expanded(game) is not True:
-                    raise ValueError(
-                        "не удалось раскрыть раздел «Персонаж»")
-
-            main_point = self.profile.point(
-                "payday_main", game.width, game.height)
-            self.status("Открываю F2 → Персонаж → Основное")
-            self.controller.click_client(game.handle, *main_point)
-            if self.stop_event.wait(self._jitter(1.3)):
-                return False
-            snapshot = self._capture_and_ocr_payday(game)
-            minutes = parse_payday_snapshot(snapshot)
-            if minutes is None:
-                raise ValueError(
-                    "страница «Основное» не открылась или OCR не смог прочитать "
-                    "поле «Время до зарплаты»")
+            menu_snapshot = self._open_payday_menu(game)
+            menu_snapshot = self._expand_payday_character(
+                game, menu_snapshot)
+            minutes = self._open_and_read_payday_main(game, menu_snapshot)
             self._record_payday_minutes(minutes)
         except OcrUnavailable as error:
             self.payday_ocr_disabled = True
@@ -1009,10 +1033,123 @@ class AntiAfkEngine:
         except (OSError, RuntimeError, ValueError) as error:
             self.payday_status = f"ошибка проверки: {error}"
             logging.warning("PayDay check failed: %s", error)
+            self._capture_payday_failure(game)
         finally:
             if menu_was_requested:
                 menu_closed = self._close_payday_menu(game)
+        if menu_closed and not self.stop_event.is_set():
+            self._read_player_vitals(game)
         return menu_closed
+
+    def _open_payday_menu(self, game: WindowInfo) -> OcrSnapshot:
+        last_error = "меню F2 не распознано"
+        for attempt in range(1, 4):
+            if attempt > 1:
+                # Normalize a half-open/partially rendered overlay before the
+                # next attempt instead of blindly toggling F2 twice.
+                self._press(VK_ESCAPE)
+                if self.stop_event.wait(self._jitter(0.45)):
+                    raise RuntimeError("проверка остановлена")
+            self.status(f"Открываю меню F2, попытка {attempt}/3")
+            self._press(VK_F2)
+            wait = self.config.payday_menu_open_seconds + (attempt - 1) * 0.45
+            if self.stop_event.wait(self._jitter(wait)):
+                raise RuntimeError("проверка остановлена")
+            screenshot = self._capture_payday_screen(
+                game, "payday-menu-latest.bmp")
+            snapshot = recognize_image(screenshot)
+            character = find_text_center(snapshot, ("Персонаж",))
+            expanded = self._payday_character_expanded(game)
+            if character is not None or expanded is not None:
+                return snapshot
+            last_error = (
+                f"после попытки {attempt} меню F2 не отрисовалось полностью")
+        raise ValueError(last_error)
+
+    def _expand_payday_character(
+            self, game: WindowInfo, snapshot: OcrSnapshot) -> OcrSnapshot:
+        for attempt in range(1, 4):
+            if (find_text_center(snapshot, ("Основное",)) is not None
+                    or self._payday_character_expanded(game) is True):
+                return snapshot
+            self.status(
+                f"Открываю F2 → Персонаж, попытка {attempt}/3")
+            character_point = (
+                find_text_center(snapshot, ("Персонаж",))
+                or self.profile.point(
+                    "payday_character", game.width, game.height))
+            self.controller.click_client(game.handle, *character_point)
+            if self.stop_event.wait(self._jitter(0.9 + attempt * 0.25)):
+                raise RuntimeError("проверка остановлена")
+            screenshot = self._capture_payday_screen(
+                game, "payday-menu-latest.bmp")
+            snapshot = recognize_image(screenshot)
+        raise ValueError(
+            "не удалось раскрыть раздел «Персонаж» после трёх попыток")
+
+    def _open_and_read_payday_main(
+            self, game: WindowInfo, snapshot: OcrSnapshot) -> int:
+        for attempt in range(1, 4):
+            self.status(
+                f"Открываю F2 → Персонаж → Основное, попытка {attempt}/3")
+            main_point = (
+                find_text_center(snapshot, ("Основное",))
+                or self.profile.point("payday_main", game.width, game.height))
+            self.controller.click_client(game.handle, *main_point)
+            if self.stop_event.wait(self._jitter(1.1 + attempt * 0.25)):
+                raise RuntimeError("проверка остановлена")
+            snapshot = self._capture_and_ocr_payday(game)
+            minutes = parse_payday_snapshot(snapshot)
+            if minutes is not None:
+                return minutes
+        raise ValueError(
+            "страница «Основное» не открылась или OCR не прочитал поле "
+            "«Время до зарплаты» после трёх попыток")
+
+    def _capture_payday_failure(self, game: WindowInfo) -> None:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        try:
+            self._capture_payday_screen(
+                game, f"payday-failure-{stamp}.bmp")
+            failures = sorted(
+                DIAGNOSTICS_DIR.glob("payday-failure-*.bmp"),
+                key=lambda path: path.stat().st_mtime,
+                reverse=True)
+            for old in failures[5:]:
+                old.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            logging.exception("PayDay failure screenshot failed")
+
+    def _read_player_vitals(self, game: WindowInfo) -> None:
+        inventory_opened = False
+        try:
+            self._set_cycle_step("чтение здоровья, еды и воды")
+            if not self.controller.focus(game.handle):
+                raise RuntimeError("не удалось активировать окно игры")
+            self._press(VK_I)
+            inventory_opened = True
+            if self.stop_event.wait(self._jitter(1.4)):
+                return
+            screenshot = self._capture_payday_screen(
+                game, "vitals-check-latest.bmp")
+            vitals = parse_vitals_snapshot(recognize_image(screenshot))
+            if not vitals.has_values:
+                raise ValueError("OCR не распознал показатели в инвентаре")
+            self.last_vitals = vitals
+            self.vitals_checked_at = time.monotonic()
+            values = (
+                f"здоровье {vitals.health if vitals.health is not None else '—'}, "
+                f"еда {vitals.food if vitals.food is not None else '—'}, "
+                f"вода {vitals.water if vitals.water is not None else '—'}")
+            self.vitals_status = values
+            logging.info("Показатели персонажа: %s", values)
+        except (OcrUnavailable, OSError, RuntimeError, ValueError) as error:
+            self.vitals_status = f"ошибка чтения: {error}"
+            logging.warning("Vitals check failed: %s", error)
+        finally:
+            if inventory_opened:
+                self._press(VK_ESCAPE)
+                self.stop_event.wait(self._jitter(0.5))
 
     def _capture_and_ocr_payday(self, game: WindowInfo) -> OcrSnapshot:
         screenshot = self._capture_payday_screen(
@@ -1147,6 +1284,7 @@ class AntiAfkEngine:
 
     def _walk_sequence(self) -> bool:
         for pass_number, gap_mean in enumerate((5.0, 4.0), start=1):
+            self._set_cycle_step(f"движение, проход {pass_number}/2")
             walk_seconds = random.uniform(
                 self.config.walk_min_seconds, self.config.walk_max_seconds)
             self.status(
@@ -1677,6 +1815,7 @@ class Application:
                 "stop": self.remote_stop,
                 "status": self.remote_status,
                 "cycle": self.remote_cycle,
+                "payday": self.remote_payday,
                 "diagnostics": self.remote_diagnostics,
             },
         )
@@ -1758,11 +1897,12 @@ class Application:
         ).pack(anchor="w", pady=(20, 8))
         tools = ttk.Frame(shell, style="App.TFrame")
         tools.pack(fill="x")
-        for column in range(5):
+        for column in range(6):
             tools.columnconfigure(column, weight=1)
         tool_buttons = (
             ("Маршрут", self.start_learning),
             ("Spawn", self.start_spawn_training),
+            ("PayDay", self.force_payday_check),
             ("Живой лог", self.show_log),
             ("Telegram", self.show_telegram),
             ("UI-профиль", self.open_profile),
@@ -1773,7 +1913,7 @@ class Application:
                 style="Secondary.TButton",
             ).grid(
                 row=0, column=column, sticky="ew",
-                padx=(0 if column == 0 else 4, 0 if column == 4 else 4),
+                padx=(0 if column == 0 else 3, 0 if column == 5 else 3),
             )
 
         footer = ttk.Frame(shell, style="App.TFrame")
@@ -1882,6 +2022,23 @@ class Application:
             return BotResult("Anti-AFK не запущен.")
         self.engine.force_cycle()
         return BotResult("Ближайшее ожидание будет пропущено.")
+
+    def remote_payday(self) -> BotResult:
+        if self.engine is None or not self.thread or not self.thread.is_alive():
+            return BotResult("Anti-AFK не запущен.")
+        self.engine.request_payday_check()
+        return BotResult(
+            "Принудительная проверка PayDay запрошена. Она выполнится в "
+            "начале ближайшего активного цикла вместе с чтением показателей.")
+
+    def force_payday_check(self) -> None:
+        if self.engine is None or not self.thread or not self.thread.is_alive():
+            self.messagebox.showwarning(
+                "PayDay", "Сначала запустите AntiAFK.")
+            return
+        self.engine.request_payday_check()
+        self.set_status(
+            "Принудительная проверка PayDay запрошена; запускаю ближайший цикл")
 
     def remote_diagnostics(self) -> BotResult:
         DIAGNOSTICS_DIR.mkdir(exist_ok=True)

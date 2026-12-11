@@ -6,6 +6,7 @@ from antiafk.ocr import (
     find_text_center,
     parse_payday_minutes,
     parse_payday_snapshot,
+    parse_vitals_snapshot,
 )
 
 
@@ -58,6 +59,35 @@ class PaydayOcrTests(unittest.TestCase):
             (OcrWord("Пе;хонаж", 200, 300, 90, 30),),
         )
         self.assertEqual(find_text_center(snapshot, ("Персонаж",)), (245, 315))
+
+    def test_extracts_inventory_vitals_by_nearby_labels(self) -> None:
+        snapshot = OcrSnapshot(
+            "Здоровье 87 Еда 78 Вода 84 Вес 18 35",
+            (
+                OcrWord("Здоровье", 90, 700, 100, 24),
+                OcrWord("87", 220, 700, 30, 24),
+                OcrWord("Еда", 90, 740, 50, 24),
+                OcrWord("78", 220, 740, 30, 24),
+                OcrWord("Вода", 90, 780, 60, 24),
+                OcrWord("84", 220, 780, 30, 24),
+                OcrWord("Вес", 800, 100, 45, 20),
+                OcrWord("18", 850, 100, 25, 20),
+                OcrWord("35", 890, 100, 25, 20),
+            ),
+        )
+        vitals = parse_vitals_snapshot(snapshot)
+        self.assertEqual(
+            (vitals.health, vitals.food, vitals.water), (87, 78, 84))
+
+    def test_does_not_guess_vitals_without_labels(self) -> None:
+        snapshot = OcrSnapshot(
+            "65 0 931 19719",
+            (
+                OcrWord("65", 800, 900, 20, 20),
+                OcrWord("0", 1000, 900, 10, 20),
+            ),
+        )
+        self.assertFalse(parse_vitals_snapshot(snapshot).has_values)
 
 
 if __name__ == "__main__":

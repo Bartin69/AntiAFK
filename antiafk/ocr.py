@@ -31,6 +31,18 @@ class OcrSnapshot:
     words: tuple[OcrWord, ...]
 
 
+@dataclass(frozen=True)
+class PlayerVitals:
+    health: int | None = None
+    food: int | None = None
+    water: int | None = None
+
+    @property
+    def has_values(self) -> bool:
+        return any(value is not None for value in (
+            self.health, self.food, self.water))
+
+
 def recognize_image(path: Path, language_tag: str = "ru-RU") -> OcrSnapshot:
     """Recognize a local image with the OCR engine built into Windows."""
     try:
@@ -157,6 +169,75 @@ def parse_payday_snapshot(snapshot: OcrSnapshot) -> int | None:
         return None
     candidates.sort(reverse=True)
     return candidates[0][1]
+
+
+def parse_vitals_snapshot(snapshot: OcrSnapshot) -> PlayerVitals:
+    """Read health, food and water values from the Majestic inventory.
+
+    The inventory theme and scaling can move the status cards, so values are
+    matched to their OCR labels instead of fixed screen coordinates. Missing
+    labels remain ``None`` rather than guessing from unrelated inventory
+    numbers.
+    """
+    aliases = {
+        "health": ("здоровье", "health", "hp"),
+        "food": ("еда", "голод", "сытость", "food", "hunger"),
+        "water": ("вода", "жажда", "water", "thirst"),
+    }
+    values: dict[str, int | None] = {
+        "health": None, "food": None, "water": None}
+    numeric_words: list[tuple[OcrWord, int]] = []
+    for word in snapshot.words:
+        match = re.fullmatch(r"\s*(100|[0-9]{1,2})\s*%?\s*", word.text)
+        if match:
+            numeric_words.append((word, int(match.group(1))))
+
+    for field, candidates in aliases.items():
+        label = _find_matching_word(snapshot, candidates)
+        if label is None:
+            continue
+        label_x, label_y = label.center
+        ranked: list[tuple[float, int]] = []
+        for number, value in numeric_words:
+            number_x, number_y = number.center
+            dx = number_x - label_x
+            dy = number_y - label_y
+            same_line = abs(dy) <= max(label.height, number.height) * 1.6
+            nearby_row = abs(dx) <= 180 and -45 <= dy <= 130
+            if not ((same_line and -80 <= dx <= 280) or nearby_row):
+                continue
+            # Prefer a value to the right on the same row, then directly below.
+            direction_penalty = 0 if dx >= -10 else 80
+            ranked.append((
+                abs(dx) + abs(dy) * 1.8 + direction_penalty,
+                value,
+            ))
+        if ranked:
+            ranked.sort(key=lambda item: item[0])
+            values[field] = ranked[0][1]
+
+    return PlayerVitals(
+        health=values["health"],
+        food=values["food"],
+        water=values["water"],
+    )
+
+
+def _find_matching_word(
+        snapshot: OcrSnapshot, candidates: Iterable[str]) -> OcrWord | None:
+    wanted = tuple(_normalize_text(value) for value in candidates)
+    best: tuple[float, OcrWord] | None = None
+    for word in snapshot.words:
+        actual = _normalize_text(word.text).strip(":")
+        if any(value == actual or value in actual for value in wanted):
+            return word
+        score = max(
+            (SequenceMatcher(None, value, actual).ratio() for value in wanted),
+            default=0.0,
+        )
+        if score >= 0.72 and (best is None or score > best[0]):
+            best = score, word
+    return best[1] if best else None
 
 
 def _normalize_text(value: str) -> str:

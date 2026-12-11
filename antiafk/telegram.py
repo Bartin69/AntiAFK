@@ -39,6 +39,7 @@ class TelegramController:
         "⏹ Стоп": "stop",
         "📊 Статус": "status",
         "⏭ Цикл сейчас": "cycle",
+        "⏱ Проверить PayDay": "payday",
         "📦 Диагностика": "diagnostics",
         "🔗 Отвязать": "unpair",
     }
@@ -209,6 +210,7 @@ class TelegramController:
             "keyboard": [
                 ["▶️ Старт", "⏹ Стоп"],
                 ["📊 Статус", "⏭ Цикл сейчас"],
+                ["⏱ Проверить PayDay"],
                 ["📦 Диагностика", "🔗 Отвязать"],
             ],
             "resize_keyboard": True,
