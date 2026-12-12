@@ -32,6 +32,8 @@ class Config:
     payday_check_enabled: bool = True
     payday_check_interval_seconds: float = 600.0
     payday_menu_open_seconds: float = 1.5
+    inventory_key: str = "I"
+    inventory_key_confirmed: bool = False
     auto_login: bool = True
     character_slot: int = 1
     spawn_index: int = 0
@@ -77,6 +79,17 @@ class Config:
                 "payday_check_interval_seconds должен быть не меньше 60")
         if self.payday_menu_open_seconds <= 0:
             raise ValueError("payday_menu_open_seconds должен быть больше нуля")
+        inventory_key = self.inventory_key.strip().upper()
+        named_keys = {
+            "TAB", "INSERT", "DELETE", "HOME", "END", "PAGEUP", "PAGEDOWN"}
+        if not ((
+                len(inventory_key) == 1
+                and inventory_key.isascii()
+                and inventory_key.isalnum())
+                or inventory_key in named_keys):
+            raise ValueError(
+                "inventory_key: укажите одну латинскую букву/цифру или "
+                "TAB, INSERT, DELETE, HOME, END, PAGEUP, PAGEDOWN")
         if self.character_slot not in (1, 2, 3):
             raise ValueError("character_slot должен быть 1, 2 или 3")
         if self.spawn_index < 0:

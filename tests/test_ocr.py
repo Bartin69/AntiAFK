@@ -18,6 +18,9 @@ class PaydayOcrTests(unittest.TestCase):
     def test_extracts_minutes_when_header_is_misread(self) -> None:
         self.assertEqual(parse_payday_minutes("Осталось 9 минут"), 9)
 
+    def test_treats_cyrillic_z_as_digit_three_in_payday_context(self) -> None:
+        self.assertEqual(parse_payday_minutes("Время до зарплаты З минуты"), 3)
+
     def test_rejects_unrelated_numbers(self) -> None:
         self.assertIsNone(parse_payday_minutes("Баланс $1 200"))
 
@@ -42,6 +45,16 @@ class PaydayOcrTests(unittest.TestCase):
             ),
         )
         self.assertIsNone(parse_payday_snapshot(snapshot))
+
+    def test_extracts_minutes_from_english_ocr_of_russian_font(self) -> None:
+        snapshot = OcrSnapshot(
+            "BpeM9 AO 3apnnaTb1 3 MhHYTb1",
+            (
+                OcrWord("3", 353, 500, 12, 15),
+                OcrWord("MhHYTb1", 370, 504, 71, 14),
+            ),
+        )
+        self.assertEqual(parse_payday_snapshot(snapshot), 3)
 
     def test_finds_menu_word_center_case_insensitively(self) -> None:
         snapshot = OcrSnapshot(
@@ -78,6 +91,36 @@ class PaydayOcrTests(unittest.TestCase):
         vitals = parse_vitals_snapshot(snapshot)
         self.assertEqual(
             (vitals.health, vitals.food, vitals.water), (87, 78, 84))
+        self.assertTrue(vitals.complete)
+
+    def test_rejects_partial_chat_values_as_complete_inventory(self) -> None:
+        snapshot = OcrSnapshot(
+            "еда 2 вода 2",
+            (
+                OcrWord("еда", 100, 100, 40, 20),
+                OcrWord("2", 150, 100, 10, 20),
+                OcrWord("вода", 100, 130, 50, 20),
+                OcrWord("2", 160, 130, 10, 20),
+            ),
+        )
+        vitals = parse_vitals_snapshot(snapshot)
+        self.assertTrue(vitals.has_values)
+        self.assertFalse(vitals.complete)
+
+    def test_extracts_vitals_from_english_ocr_transliteration(self) -> None:
+        snapshot = OcrSnapshot(
+            "3AopoBbe 91 Eaa 82 Boaa 73",
+            (
+                OcrWord("3AopoBbe", 90, 700, 100, 24),
+                OcrWord("91", 220, 700, 30, 24),
+                OcrWord("Eaa", 90, 740, 50, 24),
+                OcrWord("82", 220, 740, 30, 24),
+                OcrWord("Boaa", 90, 780, 60, 24),
+                OcrWord("73", 220, 780, 30, 24),
+            ),
+        )
+        vitals = parse_vitals_snapshot(snapshot)
+        self.assertEqual((vitals.health, vitals.food, vitals.water), (91, 82, 73))
 
     def test_does_not_guess_vitals_without_labels(self) -> None:
         snapshot = OcrSnapshot(

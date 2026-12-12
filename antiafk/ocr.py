@@ -42,6 +42,12 @@ class PlayerVitals:
         return any(value is not None for value in (
             self.health, self.food, self.water))
 
+    @property
+    def complete(self) -> bool:
+        """Whether the full inventory status block was recognized."""
+        return all(value is not None for value in (
+            self.health, self.food, self.water))
+
 
 def recognize_image(path: Path, language_tag: str = "ru-RU") -> OcrSnapshot:
     """Recognize a local image with the OCR engine built into Windows."""
@@ -115,13 +121,13 @@ def parse_payday_minutes(text: str) -> int | None:
     normalized = _normalize_text(text)
     patterns = (
         r"(?:время\s+до\s+зарплаты|pay\s*day)"
-        r"[^0-9]{0,100}([0-9]{1,3})\s*(?:мин|min)",
-        r"\b([0-9]{1,3})\s*(?:минут(?:а|ы)?|мин\.?|minutes?)\b",
+        r"[^0-9з]{0,100}([0-9з]{1,3})\s*(?:мин|min)",
+        r"\b([0-9з]{1,3})\s*(?:минут(?:а|ы)?|мин\.?|minutes?)\b",
     )
     for pattern in patterns:
         match = re.search(pattern, normalized, flags=re.DOTALL)
         if match:
-            value = int(match.group(1))
+            value = int(match.group(1).replace("з", "3"))
             if 0 <= value <= 120:
                 return value
     return None
@@ -141,9 +147,10 @@ def parse_payday_snapshot(snapshot: OcrSnapshot) -> int | None:
 
     candidates: list[tuple[int, int]] = []
     for number in snapshot.words:
-        if not re.fullmatch(r"[0-9]{1,2}", number.text.strip()):
+        numeric_text = number.text.strip().casefold().replace("з", "3")
+        if not re.fullmatch(r"[0-9]{1,2}", numeric_text):
             continue
-        value = int(number.text)
+        value = int(numeric_text)
         if not 0 <= value <= 60:
             continue
         number_right = number.x + number.width
@@ -154,6 +161,7 @@ def parse_payday_snapshot(snapshot: OcrSnapshot) -> int | None:
             minute_label = (
                 normalized.startswith("мин")
                 or normalized.startswith("min")
+                or normalized.startswith("mh")
                 or broken_cyrillic
             )
             if not minute_label:
@@ -180,9 +188,11 @@ def parse_vitals_snapshot(snapshot: OcrSnapshot) -> PlayerVitals:
     numbers.
     """
     aliases = {
-        "health": ("здоровье", "health", "hp"),
-        "food": ("еда", "голод", "сытость", "food", "hunger"),
-        "water": ("вода", "жажда", "water", "thirst"),
+        # The last aliases are the shapes produced by English Windows OCR
+        # when it sees the Russian labels in Majestic's font.
+        "health": ("здоровье", "health", "hp", "3aopobbe", "zaopobbe"),
+        "food": ("еда", "голод", "сытость", "food", "hunger", "eaa"),
+        "water": ("вода", "жажда", "water", "thirst", "boaa"),
     }
     values: dict[str, int | None] = {
         "health": None, "food": None, "water": None}
@@ -229,13 +239,19 @@ def _find_matching_word(
     best: tuple[float, OcrWord] | None = None
     for word in snapshot.words:
         actual = _normalize_text(word.text).strip(":")
-        if any(value == actual or value in actual for value in wanted):
+        if any(
+                value == actual or (len(value) >= 4 and value in actual)
+                for value in wanted):
             return word
         score = max(
-            (SequenceMatcher(None, value, actual).ratio() for value in wanted),
+            (SequenceMatcher(None, value, actual).ratio()
+             for value in wanted if len(value) >= 5 and len(actual) >= 4),
             default=0.0,
         )
-        if score >= 0.72 and (best is None or score > best[0]):
+        # Vitals labels must be much stricter than menu navigation: a loose
+        # fuzzy match can turn an arbitrary chat word plus a nearby digit into
+        # a fake food/water value.
+        if score >= 0.86 and (best is None or score > best[0]):
             best = score, word
     return best[1] if best else None
 

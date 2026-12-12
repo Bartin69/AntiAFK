@@ -25,6 +25,7 @@ from antiafk.app import (
     format_duration,
     keyboard_input_flags,
     scale_point,
+    virtual_key_from_name,
 )
 from antiafk.profiles import UiProfile
 from antiafk.spawn import SpawnTemplateStore, signature_distance
@@ -70,6 +71,12 @@ class KeyboardInputTests(unittest.TestCase):
         for key in MOVEMENT_KEYS:
             with self.subTest(key=key):
                 self.assertEqual(keyboard_input_flags(key), 0x0008)
+
+    def test_inventory_key_is_selected_from_settings(self) -> None:
+        self.assertEqual(virtual_key_from_name("i"), 0x49)
+        self.assertEqual(virtual_key_from_name("TAB"), 0x09)
+        with self.assertRaises(ValueError):
+            virtual_key_from_name("UNKNOWN")
 
 
 class PaydayMenuTests(unittest.TestCase):
@@ -180,15 +187,45 @@ class HospitalModalTests(unittest.TestCase):
             (201, 198, 199),
         ))
 
+    def test_recognizes_unhovered_gray_hospital_buttons(self) -> None:
+        self.assertTrue(is_hospital_modal_pattern(
+            (18, 18, 18),
+            (18, 18, 18),
+            (33, 33, 33),
+            (33, 33, 33),
+            (129, 130, 125),
+            (123, 124, 120),
+        ))
+
     def test_rejects_dark_world_without_hospital_buttons(self) -> None:
         self.assertFalse(is_hospital_modal_pattern(
             (17, 17, 17),
             (17, 16, 16),
-            (35, 35, 35),
-            (36, 33, 32),
+            (20, 20, 20),
+            (20, 20, 20),
             (179, 172, 169),
             (201, 198, 199),
         ))
+
+    def test_hospital_detection_sets_explicit_safety_stop(self) -> None:
+        engine = object.__new__(AntiAfkEngine)
+        engine.controller = SimpleNamespace(
+            capture_client=lambda _game, _path: None,
+            release_all=lambda: None,
+        )
+        engine.stop_event = threading.Event()
+        engine.last_error = ""
+        engine.latest_screenshot = None
+        statuses: list[str] = []
+        engine.status = statuses.append
+        game = WindowInfo(7, "game", 1920, 1080, 0, 0, True)
+
+        engine._stop_for_hospital(game)
+
+        self.assertEqual(engine.state, EngineState.SAFETY_STOP)
+        self.assertTrue(engine.stop_event.is_set())
+        self.assertIn("окно больницы", engine.last_error)
+        self.assertIn("защиты от бана", statuses[-1])
 
 
 class MarketplaceRecoveryTests(unittest.TestCase):
@@ -226,6 +263,7 @@ class MarketplaceRecoveryTests(unittest.TestCase):
         engine._press = pressed.append  # type: ignore[method-assign]
         states = iter((False, True))
         engine._is_marketplace = lambda _game: next(states)  # type: ignore[method-assign]
+        engine._raise_if_hospital = lambda _game: None  # type: ignore[method-assign]
         engine._close_warning = lambda _game: None  # type: ignore[method-assign]
         engine.status = lambda _message: None
         game = WindowInfo(7, "game", 1920, 1080, 0, 0, True)
@@ -250,6 +288,8 @@ class MarketplaceRecoveryTests(unittest.TestCase):
         engine._press = pressed.append  # type: ignore[method-assign]
         engine._is_pause_menu_open = (  # type: ignore[method-assign]
             lambda _game: False)
+        engine._is_marketplace = lambda _game: False  # type: ignore[method-assign]
+        engine._raise_if_hospital = lambda _game: None  # type: ignore[method-assign]
         engine.status = lambda _message: None
         game = WindowInfo(7, "game", 1920, 1080, 0, 0, True)
 
@@ -271,6 +311,8 @@ class MarketplaceRecoveryTests(unittest.TestCase):
         pause_states = iter((True, True, False))
         engine._is_pause_menu_open = (  # type: ignore[method-assign]
             lambda _game: next(pause_states))
+        engine._is_marketplace = lambda _game: False  # type: ignore[method-assign]
+        engine._raise_if_hospital = lambda _game: None  # type: ignore[method-assign]
         engine.status = lambda _message: None
         game = WindowInfo(7, "game", 1920, 1080, 0, 0, True)
 
@@ -322,6 +364,12 @@ class ConfigTests(unittest.TestCase):
         Config(telegram_enabled=False, telegram_token="").validate()
         with self.assertRaisesRegex(ValueError, "telegram_token"):
             Config(telegram_enabled=True, telegram_token="").validate()
+
+    def test_validates_inventory_key(self) -> None:
+        Config(inventory_key="TAB").validate()
+        Config(inventory_key="k").validate()
+        with self.assertRaises(ValueError):
+            Config(inventory_key="SPACE BAR").validate()
 
     def test_rejects_non_positive_safety_timeouts(self) -> None:
         with self.assertRaisesRegex(ValueError, "unknown_state_timeout_seconds"):

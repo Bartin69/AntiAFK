@@ -49,6 +49,15 @@ from .telegram import BotResult, TelegramController
 APP_NAME = "Anti-AFK Universal"
 GAME_PROCESS_EXECUTABLES = frozenset({"gta5.exe"})
 TABLET_VIRTUAL_KEY = 0x2D  # Insert in the current Majestic key bindings.
+NAMED_VIRTUAL_KEYS = {
+    "TAB": 0x09,
+    "INSERT": 0x2D,
+    "DELETE": 0x2E,
+    "HOME": 0x24,
+    "END": 0x23,
+    "PAGEUP": 0x21,
+    "PAGEDOWN": 0x22,
+}
 VK_W = 0x57
 VK_A = 0x41
 VK_S = 0x53
@@ -75,6 +84,20 @@ def keyboard_input_flags(virtual_key: int, key_up: bool = False) -> int:
     if key_up:
         flags |= KEYEVENTF_KEYUP
     return flags
+
+
+def virtual_key_from_name(name: str) -> int:
+    """Convert a user-facing key name into a Windows virtual-key code."""
+    normalized = name.strip().upper()
+    if normalized in NAMED_VIRTUAL_KEYS:
+        return NAMED_VIRTUAL_KEYS[normalized]
+    if len(normalized) == 1 and normalized.isascii() and normalized.isalnum():
+        return ord(normalized)
+    raise ValueError(f"Неподдерживаемая клавиша: {name}")
+
+
+class HospitalSafetyStop(RuntimeError):
+    """Raised after the hospital modal has triggered a safety stop."""
 
 
 class EngineState(str, Enum):
@@ -643,6 +666,8 @@ class AntiAfkEngine:
                         "Обнаружено меню паузы; закрываю его")
                     if self._close_detected_pause_menu(game):
                         self.marketplace_ready = self._recover_marketplace(game)
+                        if not self.marketplace_ready:
+                            self._wait_for_restricted_interface()
                     self.stop_event.wait(1)
                     continue
                 if not self._is_in_world(game) and not self._is_marketplace(game):
@@ -671,6 +696,8 @@ class AntiAfkEngine:
                     self.marketplace_failure_streak = 0
                 self.state = EngineState.MARKETPLACE
                 self._perform_cycle(game)
+            except HospitalSafetyStop:
+                break
             except OSError as error:
                 logging.exception("Ошибка Win32")
                 self.last_error = str(error)
@@ -850,6 +877,12 @@ class AntiAfkEngine:
         self.controller.release_all()
         self.stop_event.set()
 
+    def _raise_if_hospital(self, game: WindowInfo) -> None:
+        """Stop immediately when the explicit hospital dialog is visible."""
+        if self._is_hospital_modal(game):
+            self._stop_for_hospital(game)
+            raise HospitalSafetyStop(self.last_error)
+
     def _dismiss_shutdown_notice(self, game: WindowInfo) -> bool:
         for _ in range(2):
             if not self._is_shutdown_notice(game):
@@ -919,6 +952,7 @@ class AntiAfkEngine:
                 self.status(
                     "Не удалось вернуться из карты/меню в игровой мир")
                 return
+            self._raise_if_hospital(game)
             if self._payday_check_due():
                 self._set_cycle_step("проверка PayDay и показателей персонажа")
                 if not self._check_payday_health(game):
@@ -964,16 +998,30 @@ class AntiAfkEngine:
         # layers; sending all ESC events at once can make Majestic open its
         # pause/map menu after the tablet has already closed.
         for _ in range(3):
+            self._raise_if_hospital(game)
             self._press(VK_ESCAPE)
             if self.stop_event.wait(self._jitter(0.5)):
                 return False
+
+        self._raise_if_hospital(game)
 
         # Depending on whether an advert was open, the fixed three-layer close
         # can finish in the world or toggle the GTA map. Detect that exact map
         # instead of relying on the occasionally missing Majestic HUD logo.
         if self._is_pause_menu_open(game):
             return self._close_detected_pause_menu(game)
-        return True
+        # Slow rendering can leave the advert or marketplace open after the
+        # usual three layers. Close only while the marketplace detector stays
+        # positive; an extra Esc in the world would open GTA's pause menu.
+        for _ in range(3):
+            if not self._is_marketplace(game):
+                return True
+            self.status("Маркетплейс ещё открыт: закрываю дополнительный слой")
+            self._press(VK_ESCAPE)
+            if self.stop_event.wait(self._jitter(0.6)):
+                return False
+            self._raise_if_hospital(game)
+        return not self._is_marketplace(game)
 
     def _close_detected_pause_menu(self, game: WindowInfo) -> bool:
         if not self.controller.focus(game.handle):
@@ -1026,6 +1074,9 @@ class AntiAfkEngine:
                 game, menu_snapshot)
             minutes = self._open_and_read_payday_main(game, menu_snapshot)
             self._record_payday_minutes(minutes)
+        except HospitalSafetyStop:
+            menu_was_requested = False
+            menu_closed = False
         except OcrUnavailable as error:
             self.payday_ocr_disabled = True
             self.payday_status = str(error)
@@ -1044,6 +1095,7 @@ class AntiAfkEngine:
     def _open_payday_menu(self, game: WindowInfo) -> OcrSnapshot:
         last_error = "меню F2 не распознано"
         for attempt in range(1, 4):
+            self._raise_if_hospital(game)
             if attempt > 1:
                 # Normalize a half-open/partially rendered overlay before the
                 # next attempt instead of blindly toggling F2 twice.
@@ -1055,6 +1107,7 @@ class AntiAfkEngine:
             wait = self.config.payday_menu_open_seconds + (attempt - 1) * 0.45
             if self.stop_event.wait(self._jitter(wait)):
                 raise RuntimeError("проверка остановлена")
+            self._raise_if_hospital(game)
             screenshot = self._capture_payday_screen(
                 game, "payday-menu-latest.bmp")
             snapshot = recognize_image(screenshot)
@@ -1098,10 +1151,17 @@ class AntiAfkEngine:
             self.controller.click_client(game.handle, *main_point)
             if self.stop_event.wait(self._jitter(1.1 + attempt * 0.25)):
                 raise RuntimeError("проверка остановлена")
-            snapshot = self._capture_and_ocr_payday(game)
-            minutes = parse_payday_snapshot(snapshot)
-            if minutes is not None:
-                return minutes
+            self._raise_if_hospital(game)
+            screenshot = self._capture_payday_screen(
+                game, "payday-check-latest.bmp")
+            # Russian Windows OCR occasionally turns the digit 3 into the
+            # Cyrillic letter З or U+FFFD. English OCR reliably reads that
+            # same glyph as 3, so use it as a bounded second pass.
+            for language in ("ru-RU", "en-US"):
+                snapshot = recognize_image(screenshot, language)
+                minutes = parse_payday_snapshot(snapshot)
+                if minutes is not None:
+                    return minutes
         raise ValueError(
             "страница «Основное» не открылась или OCR не прочитал поле "
             "«Время до зарплаты» после трёх попыток")
@@ -1126,15 +1186,37 @@ class AntiAfkEngine:
             self._set_cycle_step("чтение здоровья, еды и воды")
             if not self.controller.focus(game.handle):
                 raise RuntimeError("не удалось активировать окно игры")
-            self._press(VK_I)
-            inventory_opened = True
-            if self.stop_event.wait(self._jitter(1.4)):
+            inventory_key = virtual_key_from_name(self.config.inventory_key)
+            self.status(
+                f"Открываю инвентарь клавишей {self.config.inventory_key.upper()}")
+            self._press(inventory_key)
+            if self.stop_event.wait(self._jitter(2.0)):
                 return
             screenshot = self._capture_payday_screen(
                 game, "vitals-check-latest.bmp")
-            vitals = parse_vitals_snapshot(recognize_image(screenshot))
-            if not vitals.has_values:
-                raise ValueError("OCR не распознал показатели в инвентаре")
+            candidates = (
+                parse_vitals_snapshot(recognize_image(screenshot, "ru-RU")),
+                parse_vitals_snapshot(recognize_image(screenshot, "en-US")),
+            )
+            vitals = PlayerVitals(
+                health=next((item.health for item in candidates
+                             if item.health is not None), None),
+                food=next((item.food for item in candidates
+                           if item.food is not None), None),
+                water=next((item.water for item in candidates
+                            if item.water is not None), None),
+            )
+            # A recognized health label is specific enough to prove the
+            # inventory status panel is open, even if another field was missed.
+            inventory_opened = vitals.health is not None
+            if not vitals.complete:
+                # Do not press Esc here: if the configured key did not open
+                # the inventory, Esc would open the pause/map screen and
+                # derail the next marketplace recovery.
+                raise ValueError(
+                    "инвентарь не открылся или не распознаны все три поля; "
+                    "проверьте клавишу инвентаря в настройках")
+            inventory_opened = True
             self.last_vitals = vitals
             self.vitals_checked_at = time.monotonic()
             values = (
@@ -1150,11 +1232,6 @@ class AntiAfkEngine:
             if inventory_opened:
                 self._press(VK_ESCAPE)
                 self.stop_event.wait(self._jitter(0.5))
-
-    def _capture_and_ocr_payday(self, game: WindowInfo) -> OcrSnapshot:
-        screenshot = self._capture_payday_screen(
-            game, "payday-check-latest.bmp")
-        return recognize_image(screenshot)
 
     def _capture_payday_screen(
             self, game: WindowInfo, filename: str) -> Path:
@@ -1325,6 +1402,7 @@ class AntiAfkEngine:
         return True
 
     def _recover_marketplace(self, game: WindowInfo) -> bool:
+        self._raise_if_hospital(game)
         if self._is_marketplace(game):
             return True
         if self.stop_event.is_set() or not self.controller.focus(game.handle):
@@ -1345,6 +1423,7 @@ class AntiAfkEngine:
         if self.stop_event.wait(self._jitter(
                 self.config.marketplace_open_seconds)):
             return False
+        self._raise_if_hospital(game)
         self._close_warning(game)
         opened = self._is_marketplace(game)
         if not opened:
@@ -1937,6 +2016,10 @@ class Application:
             return
         try:
             config = Config.load()
+            config = self.ensure_inventory_key(config)
+            if config is None:
+                self.set_status("Запуск отменён: не указана клавиша инвентаря")
+                return
             config = self.ensure_launcher_path(config)
             if config is None:
                 self.set_status("Запуск отменён: не выбран Majestic Launcher.exe")
@@ -1949,6 +2032,38 @@ class Application:
         self.stop_button.configure(state="normal")
         self.thread = threading.Thread(target=self._run_engine, daemon=True)
         self.thread.start()
+
+    def ensure_inventory_key(self, config: Config) -> Config | None:
+        """Ask once on first start, then use the value from app settings."""
+        if config.inventory_key_confirmed:
+            return config
+        while True:
+            selected = self.simpledialog.askstring(
+                "Клавиша инвентаря",
+                "Укажите клавишу, назначенную в игре на открытие инвентаря.\n"
+                "Например: I, TAB или другая латинская буква/цифра.",
+                initialvalue=config.inventory_key,
+                parent=self.root,
+            )
+            if selected is None:
+                return None
+            try:
+                normalized = selected.strip().upper()
+                virtual_key_from_name(normalized)
+                updated = replace(
+                    config,
+                    inventory_key=normalized,
+                    inventory_key_confirmed=True,
+                )
+                updated.validate()
+                updated.save()
+            except (OSError, ValueError) as error:
+                self.messagebox.showerror(
+                    "Клавиша инвентаря", str(error), parent=self.root)
+                continue
+            self.config = updated
+            self.set_status(f"Клавиша инвентаря сохранена: {normalized}")
+            return updated
 
     def ensure_launcher_path(self, config: Config) -> Config | None:
         found = discover_launcher_path(config.launcher_path)
@@ -2230,6 +2345,7 @@ class Application:
                 ("payday_check_enabled", "Проверять PayDay"),
                 ("payday_check_interval_seconds", "Интервал PayDay, сек"),
                 ("payday_menu_open_seconds", "Ожидание меню F2, сек"),
+                ("inventory_key", "Клавиша инвентаря"),
                 ("unknown_state_timeout_seconds", "Таймаут неизвестного экрана, сек"),
                 ("diagnostic_capture_interval_seconds", "Интервал снимков, сек"),
                 ("emergency_hotkey_enabled", "Аварийная остановка F12"),
@@ -2391,6 +2507,7 @@ class Application:
                 safety_value = safety_text.get("1.0", "end").strip()
                 raw["safety_probes"] = (
                     json.loads(safety_value) if safety_value else None)
+                raw["inventory_key_confirmed"] = True
                 updated = Config(**raw)
                 updated.validate()
                 updated.save()

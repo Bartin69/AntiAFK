@@ -103,10 +103,20 @@ def is_hospital_modal_pattern(
         and 20 <= left_g <= 60
         and 25 <= left_b <= 70
         and left_r >= left_g + 20)
-    right_is_dark = max(right_button) <= 60
+    # The selected button is wine-colored only while the mouse is over it.
+    # With the pointer elsewhere both hospital buttons are neutral gray, as in
+    # the user's unattended diagnostic capture.  They are still visibly
+    # lighter than the almost-black modal body.
+    background_level = max(max(background_top), max(background_center))
+    left_is_dark_button = (
+        max(left_button) <= 65
+        and min(left_button) >= background_level + 8)
+    right_is_dark = (
+        max(right_button) <= 65
+        and min(right_button) >= background_level + 8)
     outside_is_lighter = (
         sum(outside_left) / 3 >= 100
         and sum(outside_right) / 3 >= 100)
     return (
-        backgrounds_are_black and left_is_wine
+        backgrounds_are_black and (left_is_wine or left_is_dark_button)
         and right_is_dark and outside_is_lighter)
