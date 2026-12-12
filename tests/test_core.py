@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from antiafk.app import (
     AntiAfkEngine,
+    Application,
     Config,
     EngineState,
     MOVEMENT_KEYS,
@@ -24,6 +25,7 @@ from antiafk.app import (
     discover_launcher_path,
     format_duration,
     keyboard_input_flags,
+    key_name_from_tk_event,
     scale_point,
     virtual_key_from_name,
 )
@@ -75,8 +77,19 @@ class KeyboardInputTests(unittest.TestCase):
     def test_inventory_key_is_selected_from_settings(self) -> None:
         self.assertEqual(virtual_key_from_name("i"), 0x49)
         self.assertEqual(virtual_key_from_name("TAB"), 0x09)
+        self.assertEqual(virtual_key_from_name("SPACE"), 0x20)
+        self.assertEqual(virtual_key_from_name("F12"), 0x7B)
+        self.assertEqual(virtual_key_from_name("NUMPAD7"), 0x67)
         with self.assertRaises(ValueError):
             virtual_key_from_name("UNKNOWN")
+
+    def test_captures_tab_and_other_special_tk_keys(self) -> None:
+        self.assertEqual(key_name_from_tk_event("Tab", "\t"), "TAB")
+        self.assertEqual(key_name_from_tk_event("space", " "), "SPACE")
+        self.assertEqual(key_name_from_tk_event("F10"), "F10")
+        self.assertEqual(key_name_from_tk_event("Left"), "LEFT")
+        self.assertEqual(key_name_from_tk_event("KP_7"), "NUMPAD7")
+        self.assertEqual(key_name_from_tk_event("C", "c"), "C")
 
 
 class PaydayMenuTests(unittest.TestCase):
@@ -116,6 +129,28 @@ class EngineStatusTests(unittest.TestCase):
         engine.request_payday_check()
         self.assertTrue(engine.force_payday_event.is_set())
         self.assertTrue(engine.force_cycle_event.is_set())
+
+
+class InventoryKeySetupTests(unittest.TestCase):
+    def test_first_selection_is_saved_and_not_requested_again(self) -> None:
+        app = object.__new__(Application)
+        app.root = object()
+        app.set_status = lambda _message: None
+        calls: list[str] = []
+        app.capture_inventory_key = (  # type: ignore[method-assign]
+            lambda _parent, initial: calls.append(initial) or "TAB")
+
+        with patch.object(Config, "save") as save:
+            selected = app.ensure_inventory_key(Config())
+            repeated = app.ensure_inventory_key(selected)
+
+        self.assertIsNotNone(selected)
+        assert selected is not None
+        self.assertEqual(selected.inventory_key, "TAB")
+        self.assertTrue(selected.inventory_key_confirmed)
+        self.assertIs(repeated, selected)
+        self.assertEqual(calls, ["I"])
+        save.assert_called_once()
 
 
 class MapRecognitionTests(unittest.TestCase):
@@ -367,6 +402,9 @@ class ConfigTests(unittest.TestCase):
 
     def test_validates_inventory_key(self) -> None:
         Config(inventory_key="TAB").validate()
+        Config(inventory_key="SPACE").validate()
+        Config(inventory_key="F12").validate()
+        Config(inventory_key="NUMPAD4").validate()
         Config(inventory_key="k").validate()
         with self.assertRaises(ValueError):
             Config(inventory_key="SPACE BAR").validate()

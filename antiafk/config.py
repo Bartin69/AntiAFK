@@ -11,6 +11,29 @@ from .paths import CONFIG_PATH
 from .profiles import UiProfile
 
 
+SPECIAL_KEY_NAMES = (
+    "TAB", "SPACE", "ENTER", "BACKSPACE", "SHIFT", "CTRL", "ALT",
+    "CAPSLOCK", "ESCAPE", "PAUSE", "PAGEUP", "PAGEDOWN", "END", "HOME",
+    "LEFT", "UP", "RIGHT", "DOWN", "PRINTSCREEN", "INSERT", "DELETE",
+    "LWIN", "RWIN", "MENU",
+    "NUMPAD0", "NUMPAD1", "NUMPAD2", "NUMPAD3", "NUMPAD4",
+    "NUMPAD5", "NUMPAD6", "NUMPAD7", "NUMPAD8", "NUMPAD9",
+    "MULTIPLY", "ADD", "SUBTRACT", "DECIMAL", "DIVIDE", "NUMLOCK",
+    "SCROLLLOCK",
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10",
+    "F11", "F12",
+)
+
+
+def is_supported_key_name(name: str) -> bool:
+    normalized = name.strip().upper()
+    return (
+        len(normalized) == 1
+        and normalized.isascii()
+        and normalized.isalnum()
+    ) or normalized in SPECIAL_KEY_NAMES
+
+
 @dataclass(frozen=True)
 class Config:
     window_title: str = "Majestic Multiplayer"
@@ -80,16 +103,9 @@ class Config:
         if self.payday_menu_open_seconds <= 0:
             raise ValueError("payday_menu_open_seconds должен быть больше нуля")
         inventory_key = self.inventory_key.strip().upper()
-        named_keys = {
-            "TAB", "INSERT", "DELETE", "HOME", "END", "PAGEUP", "PAGEDOWN"}
-        if not ((
-                len(inventory_key) == 1
-                and inventory_key.isascii()
-                and inventory_key.isalnum())
-                or inventory_key in named_keys):
+        if not is_supported_key_name(inventory_key):
             raise ValueError(
-                "inventory_key: укажите одну латинскую букву/цифру или "
-                "TAB, INSERT, DELETE, HOME, END, PAGEUP, PAGEDOWN")
+                "inventory_key: выберите поддерживаемую клавишу в настройках")
         if self.character_slot not in (1, 2, 3):
             raise ValueError("character_slot должен быть 1, 2 или 3")
         if self.spawn_index < 0:

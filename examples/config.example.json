@@ -19,7 +19,7 @@
   "payday_check_interval_seconds": 600.0,
   "payday_menu_open_seconds": 1.5,
   "inventory_key": "I",
-  "inventory_key_confirmed": true,
+  "inventory_key_confirmed": false,
   "auto_login": true,
   "character_slot": 1,
   "spawn_index": 0,

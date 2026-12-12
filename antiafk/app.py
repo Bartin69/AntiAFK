@@ -16,7 +16,12 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable
 
-from .config import Config, discover_launcher_path, is_launcher_executable
+from .config import (
+    SPECIAL_KEY_NAMES,
+    Config,
+    discover_launcher_path,
+    is_launcher_executable,
+)
 from .detection import (
     chevron_is_expanded,
     is_current_map_pattern,
@@ -50,14 +55,42 @@ APP_NAME = "Anti-AFK Universal"
 GAME_PROCESS_EXECUTABLES = frozenset({"gta5.exe"})
 TABLET_VIRTUAL_KEY = 0x2D  # Insert in the current Majestic key bindings.
 NAMED_VIRTUAL_KEYS = {
+    "BACKSPACE": 0x08,
     "TAB": 0x09,
-    "INSERT": 0x2D,
-    "DELETE": 0x2E,
-    "HOME": 0x24,
-    "END": 0x23,
+    "ENTER": 0x0D,
+    "SHIFT": 0x10,
+    "CTRL": 0x11,
+    "ALT": 0x12,
+    "PAUSE": 0x13,
+    "CAPSLOCK": 0x14,
+    "ESCAPE": 0x1B,
+    "SPACE": 0x20,
     "PAGEUP": 0x21,
     "PAGEDOWN": 0x22,
+    "END": 0x23,
+    "HOME": 0x24,
+    "LEFT": 0x25,
+    "UP": 0x26,
+    "RIGHT": 0x27,
+    "DOWN": 0x28,
+    "PRINTSCREEN": 0x2C,
+    "INSERT": 0x2D,
+    "DELETE": 0x2E,
+    "LWIN": 0x5B,
+    "RWIN": 0x5C,
+    "MENU": 0x5D,
+    **{f"NUMPAD{number}": 0x60 + number for number in range(10)},
+    "MULTIPLY": 0x6A,
+    "ADD": 0x6B,
+    "SUBTRACT": 0x6D,
+    "DECIMAL": 0x6E,
+    "DIVIDE": 0x6F,
+    **{f"F{number}": 0x6F + number for number in range(1, 13)},
+    "NUMLOCK": 0x90,
+    "SCROLLLOCK": 0x91,
 }
+INVENTORY_KEY_CHOICES = (
+    tuple("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") + SPECIAL_KEY_NAMES)
 VK_W = 0x57
 VK_A = 0x41
 VK_S = 0x53
@@ -68,6 +101,7 @@ EXTENDED_VIRTUAL_KEYS = frozenset({
     0x25, 0x26, 0x27, 0x28,  # Left, Up, Right, Down
     0x2D, 0x2E,              # Insert, Delete
     0x2C,                    # PrintScreen
+    0x5B, 0x5C, 0x5D,        # Windows keys and context menu
     0x90,                    # NumLock
     0x6F,                    # Numpad Divide
     0xA3, 0xA5,              # Right Ctrl, Right Alt
@@ -94,6 +128,38 @@ def virtual_key_from_name(name: str) -> int:
     if len(normalized) == 1 and normalized.isascii() and normalized.isalnum():
         return ord(normalized)
     raise ValueError(f"Неподдерживаемая клавиша: {name}")
+
+
+def key_name_from_tk_event(keysym: str, char: str = "") -> str | None:
+    """Normalize a Tk key event so Tab and other navigation keys are usable."""
+    aliases = {
+        "Tab": "TAB", "ISO_Left_Tab": "TAB", "space": "SPACE",
+        "Return": "ENTER", "KP_Enter": "ENTER", "BackSpace": "BACKSPACE",
+        "Shift_L": "SHIFT", "Shift_R": "SHIFT",
+        "Control_L": "CTRL", "Control_R": "CTRL",
+        "Alt_L": "ALT", "Alt_R": "ALT", "Meta_L": "ALT", "Meta_R": "ALT",
+        "Caps_Lock": "CAPSLOCK", "Escape": "ESCAPE", "Pause": "PAUSE",
+        "Prior": "PAGEUP", "Next": "PAGEDOWN", "End": "END", "Home": "HOME",
+        "Left": "LEFT", "Up": "UP", "Right": "RIGHT", "Down": "DOWN",
+        "Print": "PRINTSCREEN", "Insert": "INSERT", "Delete": "DELETE",
+        "Super_L": "LWIN", "Super_R": "RWIN", "Menu": "MENU",
+        "KP_Multiply": "MULTIPLY", "KP_Add": "ADD", "KP_Subtract": "SUBTRACT",
+        "KP_Decimal": "DECIMAL", "KP_Divide": "DIVIDE",
+        "Num_Lock": "NUMLOCK", "Scroll_Lock": "SCROLLLOCK",
+    }
+    if keysym in aliases:
+        return aliases[keysym]
+    if keysym.startswith("KP_") and keysym[3:].isdigit():
+        number = int(keysym[3:])
+        if 0 <= number <= 9:
+            return f"NUMPAD{number}"
+    normalized = keysym.upper()
+    if normalized in NAMED_VIRTUAL_KEYS:
+        return normalized
+    for candidate in (keysym, char):
+        if len(candidate) == 1 and candidate.isascii() and candidate.isalnum():
+            return candidate.upper()
+    return None
 
 
 class HospitalSafetyStop(RuntimeError):
@@ -2037,33 +2103,103 @@ class Application:
         """Ask once on first start, then use the value from app settings."""
         if config.inventory_key_confirmed:
             return config
-        while True:
-            selected = self.simpledialog.askstring(
-                "Клавиша инвентаря",
-                "Укажите клавишу, назначенную в игре на открытие инвентаря.\n"
-                "Например: I, TAB или другая латинская буква/цифра.",
-                initialvalue=config.inventory_key,
-                parent=self.root,
+        selected = self.capture_inventory_key(
+            self.root, config.inventory_key)
+        if selected is None:
+            return None
+        try:
+            updated = replace(
+                config,
+                inventory_key=selected,
+                inventory_key_confirmed=True,
             )
-            if selected is None:
-                return None
+            updated.validate()
+            updated.save()
+        except (OSError, ValueError) as error:
+            self.messagebox.showerror(
+                "Клавиша инвентаря", str(error), parent=self.root)
+            return None
+        self.config = updated
+        self.set_status(f"Клавиша инвентаря сохранена: {selected}")
+        return updated
+
+    def capture_inventory_key(
+            self, parent: object, initial: str = "I") -> str | None:
+        """Show a modal that captures navigation and other special keys."""
+        try:
+            previous_grab = parent.grab_current()  # type: ignore[attr-defined]
+        except self.tk.TclError:
+            previous_grab = None
+        window = self.tk.Toplevel(parent)
+        window.title("Клавиша инвентаря")
+        window.geometry("500x265")
+        window.resizable(False, False)
+        window.configure(background="#0b0f15")
+        window.transient(parent)
+
+        result: dict[str, str | None] = {"value": None}
+        selected_var = self.tk.StringVar(value=initial.strip().upper() or "I")
+        hint_var = self.tk.StringVar(
+            value="Нажмите назначенную в игре клавишу…")
+
+        shell = self.ttk.Frame(
+            window, padding=(28, 24), style="App.TFrame")
+        shell.pack(fill="both", expand=True)
+        self.ttk.Label(
+            shell, text="Выбор клавиши инвентаря", style="Title.TLabel",
+        ).pack(anchor="w")
+        self.ttk.Label(
+            shell,
+            text=("Нажмите нужную клавишу на клавиатуре. Поддерживаются Tab, "
+                  "Space, стрелки, Insert/Delete, F1–F12 и цифровой блок."),
+            style="Subtitle.TLabel", wraplength=440,
+        ).pack(anchor="w", pady=(5, 16))
+        key_card = self.ttk.Frame(
+            shell, padding=(18, 14), style="Card.TFrame")
+        key_card.pack(fill="x")
+        self.ttk.Label(
+            key_card, textvariable=selected_var, style="Status.TLabel",
+        ).pack(anchor="center")
+        self.ttk.Label(
+            key_card, textvariable=hint_var, style="Muted.TLabel",
+        ).pack(anchor="center", pady=(5, 0))
+
+        def finish(value: str | None) -> None:
+            result["value"] = value
             try:
-                normalized = selected.strip().upper()
-                virtual_key_from_name(normalized)
-                updated = replace(
-                    config,
-                    inventory_key=normalized,
-                    inventory_key_confirmed=True,
-                )
-                updated.validate()
-                updated.save()
-            except (OSError, ValueError) as error:
-                self.messagebox.showerror(
-                    "Клавиша инвентаря", str(error), parent=self.root)
-                continue
-            self.config = updated
-            self.set_status(f"Клавиша инвентаря сохранена: {normalized}")
-            return updated
+                window.grab_release()
+            except self.tk.TclError:
+                pass
+            window.destroy()
+
+        def on_key(event: object) -> str:
+            keysym = str(getattr(event, "keysym", ""))
+            char = str(getattr(event, "char", ""))
+            selected = key_name_from_tk_event(keysym, char)
+            if selected is None:
+                hint_var.set("Эта клавиша не поддерживается — нажмите другую")
+                return "break"
+            selected_var.set(selected)
+            hint_var.set("Клавиша сохранена")
+            window.unbind("<KeyPress>")
+            window.after(120, lambda: finish(selected))
+            return "break"
+
+        self.ttk.Button(
+            shell, text="Отмена", command=lambda: finish(None),
+            style="Secondary.TButton", takefocus=False,
+        ).pack(side="right", pady=(16, 0))
+        window.protocol("WM_DELETE_WINDOW", lambda: finish(None))
+        window.bind("<KeyPress>", on_key)
+        window.grab_set()
+        window.after(100, window.focus_force)
+        window.wait_window()
+        if previous_grab is not None:
+            try:
+                previous_grab.grab_set()
+            except self.tk.TclError:
+                pass
+        return result["value"]
 
     def ensure_launcher_path(self, config: Config) -> Config | None:
         found = discover_launcher_path(config.launcher_path)
@@ -2419,7 +2555,12 @@ class Application:
                 else:
                     variable = self.tk.StringVar(
                         value=display_value(name, current))
-                    if name in ("character_slot", "ui_profile_mode"):
+                    if name == "inventory_key":
+                        control = self.ttk.Combobox(
+                            tab, textvariable=variable,
+                            values=INVENTORY_KEY_CHOICES,
+                            state="readonly", width=34)
+                    elif name in ("character_slot", "ui_profile_mode"):
                         values = (
                             ("1", "2", "3") if name == "character_slot"
                             else ("builtin", "custom", "verify"))
@@ -2431,7 +2572,18 @@ class Application:
                             tab, textvariable=variable, width=38,
                             show="•" if name == "telegram_token" else "")
                     control.grid(row=row, column=1, sticky="ew", pady=3)
-                    if name in browse_fields:
+                    if name == "inventory_key":
+                        def capture_key(
+                                key_variable: object = variable) -> None:
+                            selected = self.capture_inventory_key(
+                                window, str(key_variable.get()))  # type: ignore[attr-defined]
+                            if selected is not None:
+                                key_variable.set(selected)  # type: ignore[attr-defined]
+                        self.ttk.Button(
+                            tab, text="Нажать клавишу", command=capture_key,
+                            style="Secondary.TButton",
+                        ).grid(row=row, column=2, padx=(10, 0), pady=2)
+                    elif name in browse_fields:
                         def browse(
                                 field_name: str = name,
                                 kind: str = browse_fields[name]) -> None:
