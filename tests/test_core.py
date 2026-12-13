@@ -30,6 +30,7 @@ from antiafk.app import (
     virtual_key_from_name,
 )
 from antiafk.profiles import UiProfile
+from antiafk.ocr import PlayerVitals
 from antiafk.spawn import SpawnTemplateStore, signature_distance
 from antiafk.telegram import TelegramController
 
@@ -151,6 +152,36 @@ class InventoryKeySetupTests(unittest.TestCase):
         self.assertIs(repeated, selected)
         self.assertEqual(calls, ["I"])
         save.assert_called_once()
+
+    def test_inventory_is_closed_with_the_same_configured_key(self) -> None:
+        class StopEvent:
+            @staticmethod
+            def wait(_seconds: float) -> bool:
+                return False
+
+        engine = object.__new__(AntiAfkEngine)
+        engine.config = Config(
+            inventory_key="TAB", inventory_key_confirmed=True)
+        engine.controller = SimpleNamespace(focus=lambda _handle: True)
+        engine.stop_event = StopEvent()  # type: ignore[assignment]
+        engine.status = lambda _message: None
+        engine._set_cycle_step = lambda _step: None  # type: ignore[method-assign]
+        engine._jitter = lambda _seconds: 0.0  # type: ignore[method-assign]
+        engine._capture_payday_screen = (  # type: ignore[method-assign]
+            lambda _game, _filename: Path("unused.bmp"))
+        pressed: list[int] = []
+        engine._press = pressed.append  # type: ignore[method-assign]
+        engine.last_vitals = PlayerVitals()
+        engine.vitals_checked_at = None
+        engine.vitals_status = ""
+        game = WindowInfo(7, "game", 1920, 1080, 0, 0, True)
+
+        with patch(
+                "antiafk.app.parse_vitals_bars_image",
+                return_value=PlayerVitals(health=90, food=53, water=18)):
+            engine._read_player_vitals(game)
+
+        self.assertEqual(pressed, [0x09, 0x09])
 
 
 class MapRecognitionTests(unittest.TestCase):

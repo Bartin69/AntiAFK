@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
+import tempfile
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -47,6 +49,127 @@ class PlayerVitals:
         """Whether the full inventory status block was recognized."""
         return all(value is not None for value in (
             self.health, self.food, self.water))
+
+
+def parse_vitals_bars_image(path: Path) -> PlayerVitals | None:
+    """Read Majestic vitals from the colored inventory status bars.
+
+    The current inventory has no OCR labels next to these values.  Its yellow,
+    blue and red fills directly encode food, water and health as percentages.
+    Return ``None`` unless all three expected bar tracks are present, which also
+    gives the caller a reliable signal that the inventory actually opened.
+    """
+    try:
+        from PIL import Image
+    except ImportError as error:
+        raise OcrUnavailable(
+            "Pillow не установлен; выполните pip install -r requirements.txt"
+        ) from error
+
+    with Image.open(path) as source:
+        image = source.convert("RGB")
+        width, height = image.size
+
+        left = round(812 * width / 1920)
+        right = round(1099 * width / 1920)
+        if right <= left:
+            return None
+
+        rows = {
+            "food": round(494 * height / 1080),
+            "water": round(521 * height / 1080),
+            "health": round(548 * height / 1080),
+        }
+
+        def neutral_track(color: tuple[int, int, int]) -> bool:
+            return max(color) - min(color) <= 16 and 30 <= sum(color) / 3 <= 105
+
+        def food_fill(color: tuple[int, int, int]) -> bool:
+            red, green, blue = color
+            return red >= 170 and green >= 105 and blue <= 120
+
+        def water_fill(color: tuple[int, int, int]) -> bool:
+            red, green, blue = color
+            return blue >= 160 and green >= 95 and red <= 130
+
+        def health_fill(color: tuple[int, int, int]) -> bool:
+            red, green, blue = color
+            return red >= 170 and green <= 130 and blue <= 130
+
+        predicates = {
+            "food": food_fill,
+            "water": water_fill,
+            "health": health_fill,
+        }
+        bar_values: dict[str, int] = {}
+        total = right - left + 1
+        for field, y in rows.items():
+            if not 0 <= y < height:
+                return None
+            predicate = predicates[field]
+            colors = [image.getpixel((x, y)) for x in range(left, right + 1)]
+            track_pixels = sum(
+                1 for color in colors
+                if predicate(color) or neutral_track(color))
+            if track_pixels / total < 0.88:
+                return None
+            filled = [
+                index for index, color in enumerate(colors) if predicate(color)]
+            value = 0 if not filled else round((max(filled) + 1) / total * 100)
+            bar_values[field] = max(0, min(100, value))
+
+        # Independently OCR the three printed numbers. A large dark canvas and
+        # upscaling are important: WinRT ignores the original 10-pixel glyphs.
+        digit_values: dict[str, int | None] = {
+            "food": None, "water": None, "health": None}
+        try:
+            with tempfile.TemporaryDirectory(prefix="antiafk-vitals-") as temp:
+                temp_dir = Path(temp)
+                for field, reference_y in (
+                        ("food", 494), ("water", 521), ("health", 548)):
+                    x0 = round(1120 * width / 1920)
+                    x1 = round(1146 * width / 1920)
+                    y0 = round((reference_y - 10) * height / 1080)
+                    y1 = round((reference_y + 10) * height / 1080)
+                    glyph = image.crop((x0, y0, x1, y1)).convert("L")
+                    glyph = glyph.resize((26, 20), Image.Resampling.LANCZOS)
+                    canvas = Image.new("L", (100, 60), 0)
+                    canvas.paste(glyph, (37, 20))
+                    canvas = canvas.resize(
+                        (1200, 720), Image.Resampling.LANCZOS)
+                    digit_path = temp_dir / f"{field}.png"
+                    canvas.save(digit_path)
+                    snapshot = recognize_image(digit_path, "en-US")
+                    match = re.search(r"\b(100|[0-9]{1,2})\b", snapshot.text)
+                    if match:
+                        digit_values[field] = int(match.group(1))
+        except (OcrUnavailable, OSError, RuntimeError, ValueError) as error:
+            logging.info("Vitals digit OCR unavailable: %s", error)
+
+    resolved: dict[str, int] = {}
+    for field, bar_value in bar_values.items():
+        digit_value = digit_values[field]
+        if digit_value is None:
+            logging.info(
+                "Vitals %s: шкала=%s, цифра OCR не прочитана",
+                field, bar_value)
+            resolved[field] = bar_value
+        elif abs(digit_value - bar_value) <= 2:
+            logging.info(
+                "Vitals %s verified: шкала=%s, цифра=%s",
+                field, bar_value, digit_value)
+            resolved[field] = digit_value
+        else:
+            logging.warning(
+                "Vitals %s mismatch: шкала=%s, цифра=%s; использую шкалу",
+                field, bar_value, digit_value)
+            resolved[field] = bar_value
+
+    return PlayerVitals(
+        health=resolved["health"],
+        food=resolved["food"],
+        water=resolved["water"],
+    )
 
 
 def recognize_image(path: Path, language_tag: str = "ru-RU") -> OcrSnapshot:

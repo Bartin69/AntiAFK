@@ -35,6 +35,7 @@ from .ocr import (
     PlayerVitals,
     find_text_center,
     parse_payday_snapshot,
+    parse_vitals_bars_image,
     parse_vitals_snapshot,
     recognize_image,
 )
@@ -1260,21 +1261,24 @@ class AntiAfkEngine:
                 return
             screenshot = self._capture_payday_screen(
                 game, "vitals-check-latest.bmp")
-            candidates = (
-                parse_vitals_snapshot(recognize_image(screenshot, "ru-RU")),
-                parse_vitals_snapshot(recognize_image(screenshot, "en-US")),
-            )
-            vitals = PlayerVitals(
-                health=next((item.health for item in candidates
-                             if item.health is not None), None),
-                food=next((item.food for item in candidates
-                           if item.food is not None), None),
-                water=next((item.water for item in candidates
-                            if item.water is not None), None),
-            )
-            # A recognized health label is specific enough to prove the
-            # inventory status panel is open, even if another field was missed.
-            inventory_opened = vitals.health is not None
+            vitals = parse_vitals_bars_image(screenshot)
+            inventory_opened = vitals is not None
+            if vitals is None:
+                # Compatibility fallback for older inventory themes that had
+                # text labels instead of the current colored status bars.
+                candidates = (
+                    parse_vitals_snapshot(recognize_image(screenshot, "ru-RU")),
+                    parse_vitals_snapshot(recognize_image(screenshot, "en-US")),
+                )
+                vitals = PlayerVitals(
+                    health=next((item.health for item in candidates
+                                 if item.health is not None), None),
+                    food=next((item.food for item in candidates
+                               if item.food is not None), None),
+                    water=next((item.water for item in candidates
+                                if item.water is not None), None),
+                )
+                inventory_opened = vitals.health is not None
             if not vitals.complete:
                 # Do not press Esc here: if the configured key did not open
                 # the inventory, Esc would open the pause/map screen and
@@ -1296,7 +1300,9 @@ class AntiAfkEngine:
             logging.warning("Vitals check failed: %s", error)
         finally:
             if inventory_opened:
-                self._press(VK_ESCAPE)
+                # Majestic toggles the inventory with its assigned key; Esc
+                # does not close this interface and can open the pause map.
+                self._press(inventory_key)
                 self.stop_event.wait(self._jitter(0.5))
 
     def _capture_payday_screen(

@@ -1,4 +1,8 @@
+import tempfile
 import unittest
+from pathlib import Path
+
+from PIL import Image, ImageDraw
 
 from antiafk.ocr import (
     OcrSnapshot,
@@ -6,6 +10,7 @@ from antiafk.ocr import (
     find_text_center,
     parse_payday_minutes,
     parse_payday_snapshot,
+    parse_vitals_bars_image,
     parse_vitals_snapshot,
 )
 
@@ -131,6 +136,35 @@ class PaydayOcrTests(unittest.TestCase):
             ),
         )
         self.assertFalse(parse_vitals_snapshot(snapshot).has_values)
+
+    def test_reads_inventory_values_from_colored_bar_lengths(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "inventory.bmp"
+            image = Image.new("RGB", (1920, 1080), (20, 20, 20))
+            draw = ImageDraw.Draw(image)
+            total = 1099 - 812 + 1
+            bars = (
+                (494, 53, (255, 198, 64)),
+                (521, 18, (64, 182, 255)),
+                (548, 90, (255, 64, 64)),
+            )
+            for y, value, color in bars:
+                draw.line((812, y, 1099, y), fill=(62, 61, 59))
+                filled = round(total * value / 100)
+                draw.line((812, y, 812 + filled - 1, y), fill=color)
+            image.save(path)
+
+            vitals = parse_vitals_bars_image(path)
+
+        self.assertIsNotNone(vitals)
+        assert vitals is not None
+        self.assertEqual((vitals.health, vitals.food, vitals.water), (90, 53, 18))
+
+    def test_rejects_screen_without_inventory_bar_tracks(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "world.bmp"
+            Image.new("RGB", (1920, 1080), (20, 20, 20)).save(path)
+            self.assertIsNone(parse_vitals_bars_image(path))
 
 
 if __name__ == "__main__":
