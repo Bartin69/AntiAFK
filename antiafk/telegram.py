@@ -22,6 +22,7 @@ PAIRING_TTL_SECONDS = 10 * 60
 class BotResult:
     text: str
     document: Path | None = None
+    parse_mode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -35,12 +36,18 @@ class TelegramController:
     """Optional Bot API controller secured by a local one-time pairing code."""
 
     BUTTONS = {
+        "▶️ Запустить": "start",
+        "⏹ Остановить": "stop",
+        "📊 Состояние": "status",
+        "⚡ Цикл сейчас": "cycle",
+        "⏱ Проверить PayDay": "payday",
+        "📦 Диагностика": "diagnostics",
+        "🔐 Отвязать": "unpair",
+        # Keep old reply-keyboard buttons working after an update.
         "▶️ Старт": "start",
         "⏹ Стоп": "stop",
         "📊 Статус": "status",
         "⏭ Цикл сейчас": "cycle",
-        "⏱ Проверить PayDay": "payday",
-        "📦 Диагностика": "diagnostics",
         "🔗 Отвязать": "unpair",
     }
 
@@ -57,6 +64,8 @@ class TelegramController:
         self._pairing_code = ""
         self._pairing_deadline = 0.0
         self._lock = threading.Lock()
+        self._poll_error_streak = 0
+        self._last_poll_error_log_at = 0.0
 
     @property
     def enabled(self) -> bool:
@@ -107,9 +116,20 @@ class TelegramController:
                 for update in response.get("result", []):
                     self.offset = max(self.offset, int(update["update_id"]) + 1)
                     self._handle_update(update)
+                self._poll_error_streak = 0
             except (OSError, ValueError, KeyError) as error:
-                logging.warning("Telegram polling error: %s", error)
-                self.stop_event.wait(5)
+                self._poll_error_streak += 1
+                delay = min(60, 5 * (2 ** min(self._poll_error_streak - 1, 4)))
+                now = time.monotonic()
+                if (self._poll_error_streak == 1
+                        or now - self._last_poll_error_log_at >= 300):
+                    logging.warning(
+                        "Telegram connection unavailable: %s; retry in %s s",
+                        error, delay)
+                    self._last_poll_error_log_at = now
+                else:
+                    logging.debug("Telegram retry after: %s", error)
+                self.stop_event.wait(delay)
 
     def _handle_update(self, update: dict[str, Any]) -> None:
         message = update.get("message") or {}
@@ -130,11 +150,15 @@ class TelegramController:
                 user_id, chat_id)
             return
         if text == "/start":
-            self._send_message(chat_id, "Anti-AFK подключён к этому пользователю.")
+            self._send_message(
+                chat_id,
+                "🛡 AntiAFK подключён\n\nУправление доступно кнопками ниже.")
             return
         action = self.BUTTONS.get(text)
         if action == "unpair":
-            self._send_message(chat_id, "Привязка удалена. Новый код показан в приложении.")
+            self._send_message(
+                chat_id,
+                "🔐 Привязка удалена. Новый код показан в приложении.")
             self.reset_pairing()
             return
         handler = self.handlers.get(action or "")
@@ -145,8 +169,8 @@ class TelegramController:
             result = handler()
         except Exception as error:
             logging.exception("Telegram command %s failed", action)
-            result = BotResult(f"Ошибка команды: {error}")
-        self._send_message(chat_id, result.text)
+            result = BotResult(f"❌ Ошибка команды: {error}")
+        self._send_message(chat_id, result.text, result.parse_mode)
         if result.document and result.document.is_file():
             self._send_document(chat_id, result.document)
 
@@ -173,7 +197,9 @@ class TelegramController:
         self.binding = TelegramBinding(user_id, chat_id, username)
         self._save_binding(self.binding)
         logging.info("Telegram paired with user=%s chat=%s", user_id, chat_id)
-        self._send_message(chat_id, "Привязка выполнена. Управление доступно кнопками.")
+        self._send_message(
+            chat_id,
+            "✅ Привязка выполнена\n\nAntiAFK готов к управлению.")
 
     def _is_authorized(self, chat_id: int, user_id: int) -> bool:
         return bool(
@@ -205,22 +231,29 @@ class TelegramController:
         }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         temporary.replace(self.binding_path)
 
-    def _send_message(self, chat_id: int, text: str) -> None:
+    def _send_message(
+            self, chat_id: int, text: str,
+            parse_mode: str | None = None) -> None:
         keyboard = {
             "keyboard": [
-                ["▶️ Старт", "⏹ Стоп"],
-                ["📊 Статус", "⏭ Цикл сейчас"],
-                ["⏱ Проверить PayDay"],
-                ["📦 Диагностика", "🔗 Отвязать"],
+                ["▶️ Запустить", "⏹ Остановить"],
+                ["📊 Состояние", "⚡ Цикл сейчас"],
+                ["⏱ Проверить PayDay", "📦 Диагностика"],
+                ["🔐 Отвязать"],
             ],
             "resize_keyboard": True,
             "is_persistent": True,
+            "input_field_placeholder": "Выберите действие AntiAFK",
         }
-        self._call("sendMessage", {
+        params: dict[str, object] = {
             "chat_id": chat_id,
             "text": text[:4000],
             "reply_markup": json.dumps(keyboard, ensure_ascii=False),
-        })
+            "disable_web_page_preview": True,
+        }
+        if parse_mode:
+            params["parse_mode"] = parse_mode
+        self._call("sendMessage", params)
 
     def _send_plain(self, chat_id: int, text: str) -> None:
         self._call("sendMessage", {"chat_id": chat_id, "text": text[:4000]})

@@ -120,3 +120,39 @@ def is_hospital_modal_pattern(
     return (
         backgrounds_are_black and (left_is_wine or left_is_dark_button)
         and right_is_dark and outside_is_lighter)
+
+
+def is_phone_panel_pattern(
+        left_border: Color,
+        right_border: Color,
+        screen_top: Color,
+        screen_center: Color,
+        screen_bottom: Color,
+) -> bool:
+    """Recognize the phone/tablet panel opened on the right side."""
+    borders_are_black = max(left_border) <= 22 and max(right_border) <= 22
+    screen_is_light = all(
+        min(color) >= 215 and max(color) - min(color) <= 30
+        for color in (screen_top, screen_center, screen_bottom)
+    )
+    return borders_are_black and screen_is_light
+
+
+def is_disconnected_screen_pattern(
+        modal_background: Color,
+        exit_button: Color,
+        error_icon: Color,
+        outside_left: Color,
+        outside_right: Color,
+) -> bool:
+    """Recognize Majestic's explicit 'Connection lost' screen."""
+    background_is_black = max(modal_background) <= 25
+    button_is_gray = (
+        25 <= min(exit_button) <= 55
+        and max(exit_button) - min(exit_button) <= 6)
+    red, green, blue = error_icon
+    icon_is_red = red >= 150 and green <= 80 and blue <= 130
+    outside_is_black = max(outside_left) <= 15 and max(outside_right) <= 15
+    return (
+        background_is_black and button_is_gray and icon_is_red
+        and outside_is_black)

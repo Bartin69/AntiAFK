@@ -18,6 +18,8 @@ from antiafk.app import (
     is_four_by_three,
     is_game_process_executable,
     is_hospital_modal_pattern,
+    is_disconnected_screen_pattern,
+    is_phone_panel_pattern,
     is_current_map_pattern,
     is_launcher_executable,
     is_pause_menu_pattern,
@@ -112,6 +114,7 @@ class EngineStatusTests(unittest.TestCase):
         engine.next_cycle_at = 165.0
         engine.payday_status = "базовое значение: 47 мин"
         engine.vitals_status = "здоровье 87, еда 78, вода 84"
+        engine.last_vitals = PlayerVitals(health=87, food=78, water=84)
         engine.vitals_checked_at = 90.0
         engine.last_error = ""
         return engine
@@ -130,6 +133,14 @@ class EngineStatusTests(unittest.TestCase):
         engine.request_payday_check()
         self.assertTrue(engine.force_payday_event.is_set())
         self.assertTrue(engine.force_cycle_event.is_set())
+
+    def test_telegram_snapshot_is_a_readable_html_dashboard(self) -> None:
+        engine = self._engine()
+        with patch("antiafk.app.time.monotonic", return_value=100.0):
+            snapshot = engine.telegram_snapshot()
+        self.assertIn("<b>AntiAFK · контроль</b>", snapshot)
+        self.assertIn("❤️ <b>Здоровье:</b> 87", snapshot)
+        self.assertIn("💧 <b>Вода:</b> 84", snapshot)
 
 
 class InventoryKeySetupTests(unittest.TestCase):
@@ -294,6 +305,78 @@ class HospitalModalTests(unittest.TestCase):
         self.assertIn("защиты от бана", statuses[-1])
 
 
+class PhoneAndDisconnectTests(unittest.TestCase):
+    def test_recognizes_attached_phone_chat_panel(self) -> None:
+        self.assertTrue(is_phone_panel_pattern(
+            (0, 0, 0),
+            (0, 0, 0),
+            (255, 255, 255),
+            (255, 255, 255),
+            (255, 255, 255),
+        ))
+        self.assertFalse(is_phone_panel_pattern(
+            (45, 45, 45),
+            (0, 0, 0),
+            (255, 255, 255),
+            (255, 255, 255),
+            (255, 255, 255),
+        ))
+
+    def test_recognizes_attached_restart_server_screen(self) -> None:
+        self.assertTrue(is_disconnected_screen_pattern(
+            (11, 11, 13),
+            (37, 37, 37),
+            (232, 28, 90),
+            (0, 1, 1),
+            (0, 1, 1),
+        ))
+
+    def test_phone_is_closed_with_configured_page_up_key(self) -> None:
+        class StopEvent:
+            @staticmethod
+            def wait(_seconds: float) -> bool:
+                return False
+
+        pressed: list[int] = []
+        engine = object.__new__(AntiAfkEngine)
+        engine.config = Config(phone_close_key="PAGEUP")
+        engine.controller = SimpleNamespace(focus=lambda _handle: True)
+        engine.stop_event = StopEvent()  # type: ignore[assignment]
+        engine._press = pressed.append  # type: ignore[method-assign]
+        engine._jitter = lambda seconds: seconds  # type: ignore[method-assign]
+        engine._is_phone_panel_open = (  # type: ignore[method-assign]
+            lambda _game: False)
+        engine.status = lambda _message: None
+        game = WindowInfo(77, "game", 1920, 1080, 0, 0, True)
+
+        self.assertTrue(engine._close_phone_panel(game))
+        self.assertEqual(pressed, [0x21])
+
+    def test_restart_server_terminates_game_and_requests_app_exit(self) -> None:
+        terminated: list[int] = []
+        engine = object.__new__(AntiAfkEngine)
+        engine.controller = SimpleNamespace(
+            capture_client=lambda _game, _path: None,
+            release_all=lambda: None,
+            terminate_window_process=terminated.append,
+        )
+        engine.stop_event = threading.Event()
+        engine.last_error = ""
+        engine.latest_screenshot = None
+        engine.exit_application_requested = False
+        statuses: list[str] = []
+        engine.status = statuses.append
+        game = WindowInfo(77, "game", 1920, 1080, 0, 0, True)
+
+        engine._stop_for_disconnect(game)
+
+        self.assertEqual(terminated, [77])
+        self.assertTrue(engine.exit_application_requested)
+        self.assertTrue(engine.stop_event.is_set())
+        self.assertEqual(engine.state, EngineState.SAFETY_STOP)
+        self.assertIn("Restart server", statuses[-1])
+
+
 class MarketplaceRecoveryTests(unittest.TestCase):
     def test_uses_insert_and_only_succeeds_after_marketplace_is_visible(self) -> None:
         class StopEvent:
@@ -355,12 +438,13 @@ class MarketplaceRecoveryTests(unittest.TestCase):
         engine._is_pause_menu_open = (  # type: ignore[method-assign]
             lambda _game: False)
         engine._is_marketplace = lambda _game: False  # type: ignore[method-assign]
+        engine._is_phone_panel_open = lambda _game: False  # type: ignore[method-assign]
         engine._raise_if_hospital = lambda _game: None  # type: ignore[method-assign]
         engine.status = lambda _message: None
         game = WindowInfo(7, "game", 1920, 1080, 0, 0, True)
 
         self.assertTrue(engine._return_to_world(game))
-        self.assertEqual(pressed, [0x1B] * 2)
+        self.assertEqual(pressed, [0x1B, 0x2D])
 
     def test_closes_ad_marketplace_and_tablet_when_all_are_present(self) -> None:
         class StopEvent:
@@ -375,15 +459,16 @@ class MarketplaceRecoveryTests(unittest.TestCase):
         engine._press = pressed.append  # type: ignore[method-assign]
         engine._is_pause_menu_open = (  # type: ignore[method-assign]
             lambda _game: False)
-        marketplace_states = iter((True, False, False))
+        marketplace_states = iter((True, False, False, False))
         engine._is_marketplace = (  # type: ignore[method-assign]
             lambda _game: next(marketplace_states))
+        engine._is_phone_panel_open = lambda _game: False  # type: ignore[method-assign]
         engine._raise_if_hospital = lambda _game: None  # type: ignore[method-assign]
         engine.status = lambda _message: None
         game = WindowInfo(7, "game", 1920, 1080, 0, 0, True)
 
         self.assertTrue(engine._return_to_world(game))
-        self.assertEqual(pressed, [0x1B] * 3)
+        self.assertEqual(pressed, [0x1B, 0x1B, 0x2D])
 
     def test_closes_map_once_and_stops_sending_escape(self) -> None:
         class StopEvent:
@@ -406,7 +491,7 @@ class MarketplaceRecoveryTests(unittest.TestCase):
         game = WindowInfo(7, "game", 1920, 1080, 0, 0, True)
 
         self.assertTrue(engine._return_to_world(game))
-        self.assertEqual(pressed, [0x1B] * 2)
+        self.assertEqual(pressed, [0x1B])
 
     def test_payday_menu_close_never_sends_speculative_second_escape(self) -> None:
         class StopEvent:
@@ -480,6 +565,9 @@ class ConfigTests(unittest.TestCase):
         Config(inventory_key="k").validate()
         with self.assertRaises(ValueError):
             Config(inventory_key="SPACE BAR").validate()
+        Config(phone_close_key="PAGEUP").validate()
+        with self.assertRaisesRegex(ValueError, "phone_close_key"):
+            Config(phone_close_key="NOT A KEY").validate()
 
     def test_rejects_non_positive_safety_timeouts(self) -> None:
         with self.assertRaisesRegex(ValueError, "unknown_state_timeout_seconds"):
@@ -566,6 +654,28 @@ class TelegramPairingTests(unittest.TestCase):
             restored = TelegramController(
                 "test-token", Path(directory) / "binding.json", {})
             self.assertTrue(restored._is_authorized(200, 100))
+
+    def test_pretty_keyboard_and_html_mode_are_sent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            controller = TelegramController(
+                "test-token", Path(directory) / "binding.json", {})
+            calls: list[tuple[str, dict[str, object]]] = []
+            controller._call = (  # type: ignore[method-assign]
+                lambda method, params, timeout=15: calls.append(
+                    (method, params)) or {"ok": True})
+
+            controller._send_message(
+                123, "🛡 <b>AntiAFK</b>", parse_mode="HTML")
+
+            self.assertEqual(calls[0][0], "sendMessage")
+            params = calls[0][1]
+            self.assertEqual(params["parse_mode"], "HTML")
+            keyboard = json.loads(str(params["reply_markup"]))
+            self.assertEqual(keyboard["keyboard"][0], [
+                "▶️ Запустить", "⏹ Остановить"])
+            self.assertEqual(
+                keyboard["input_field_placeholder"],
+                "Выберите действие AntiAFK")
 
 
 class UiProfileTests(unittest.TestCase):

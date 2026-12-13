@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import html
 import json
 import logging
 import os
@@ -25,8 +26,10 @@ from .config import (
 from .detection import (
     chevron_is_expanded,
     is_current_map_pattern,
+    is_disconnected_screen_pattern,
     is_hospital_modal_pattern,
     is_pause_menu_pattern,
+    is_phone_panel_pattern,
     is_shutdown_notice_pattern,
 )
 from .ocr import (
@@ -233,6 +236,8 @@ if sys.platform == "win32":
     SRCCOPY = 0x00CC0020
     DIB_RGB_COLORS = 0
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    PROCESS_TERMINATE = 0x0001
+    SYNCHRONIZE = 0x00100000
 
     class RECT(ctypes.Structure):
         _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
@@ -332,6 +337,10 @@ if sys.platform == "win32":
     kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateProcess.restype = wintypes.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
 
 
 @dataclass(frozen=True)
@@ -489,6 +498,24 @@ class WindowsController:
         for virtual_key in tuple(self._pressed):
             self.key_up(virtual_key)
 
+    @staticmethod
+    def terminate_window_process(hwnd: int) -> None:
+        """Terminate exactly the process that owns the supplied game window."""
+        process_id = wintypes.DWORD()
+        if not user32.GetWindowThreadProcessId(
+                hwnd, ctypes.byref(process_id)) or not process_id.value:
+            raise OSError("Не удалось определить процесс Majestic")
+        process = kernel32.OpenProcess(
+            PROCESS_TERMINATE | SYNCHRONIZE, False, process_id.value)
+        if not process:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            if not kernel32.TerminateProcess(process, 0):
+                raise ctypes.WinError(ctypes.get_last_error())
+            kernel32.WaitForSingleObject(process, 5000)
+        finally:
+            kernel32.CloseHandle(process)
+
     def press(self, virtual_key: int, seconds: float = 0.1) -> None:
         self.key_down(virtual_key)
         try:
@@ -630,6 +657,7 @@ class AntiAfkEngine:
         self.last_vitals = PlayerVitals()
         self.vitals_checked_at: float | None = None
         self.vitals_status = "ещё не проверялись"
+        self.exit_application_requested = False
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -666,6 +694,54 @@ class AntiAfkEngine:
             message += f"\nПоследняя ошибка: {self.last_error}"
         return message
 
+    def telegram_snapshot(self) -> str:
+        """Return a compact HTML dashboard for Telegram."""
+        state_icons = {
+            EngineState.STOPPED: "⚪️",
+            EngineState.ACTIVE_CYCLE: "🟢",
+            EngineState.SLEEPING: "🟢",
+            EngineState.MARKETPLACE: "🟢",
+            EngineState.SAFETY_STOP: "🔴",
+            EngineState.ERROR: "🔴",
+        }
+        icon = state_icons.get(self.state, "🟡")
+        lines = [
+            "🛡 <b>AntiAFK · контроль</b>",
+            "",
+            f"{icon} <b>Состояние:</b> {html.escape(self.state.value)}",
+        ]
+        if self.state == EngineState.ACTIVE_CYCLE and self.current_step:
+            lines.append(f"🔄 <b>Шаг:</b> {html.escape(self.current_step)}")
+        if self.state == EngineState.SLEEPING and self.next_cycle_at is not None:
+            remaining = format_duration(self.next_cycle_at - time.monotonic())
+            lines.append(f"⏳ <b>Следующий цикл:</b> через {remaining}")
+        if (self.config.payday_check_enabled
+                or self.payday_status != "проверка ещё не выполнялась"):
+            lines.append(
+                f"💰 <b>PayDay:</b> {html.escape(self.payday_status)}")
+
+        lines.append("")
+        if self.last_vitals.complete:
+            lines.extend((
+                f"❤️ <b>Здоровье:</b> {self.last_vitals.health}",
+                f"🍔 <b>Еда:</b> {self.last_vitals.food}",
+                f"💧 <b>Вода:</b> {self.last_vitals.water}",
+            ))
+            if self.vitals_checked_at is not None:
+                age = format_duration(
+                    time.monotonic() - self.vitals_checked_at)
+                lines.append(f"🕒 <i>Замер выполнен {age} назад</i>")
+        else:
+            lines.append(
+                "❤️🍔💧 <b>Показатели:</b> "
+                + html.escape(self.vitals_status))
+        if self.last_error:
+            lines.extend((
+                "",
+                f"⚠️ <b>Последняя ошибка:</b> {html.escape(self.last_error)}",
+            ))
+        return "\n".join(lines)
+
     def _set_state(self, state: EngineState, message: str) -> None:
         self.state = state
         self.status(message)
@@ -692,6 +768,9 @@ class AntiAfkEngine:
                 if self._is_hospital_modal(game):
                     self._stop_for_hospital(game)
                     break
+                if self._is_disconnected_screen(game):
+                    self._stop_for_disconnect(game)
+                    break
                 if self._is_shutdown_notice(game):
                     # Closing this notification does not cancel the user's
                     # scheduled shutdown; it only removes the modal overlay.
@@ -701,6 +780,15 @@ class AntiAfkEngine:
                         "Обнаружено уведомление выключения Windows; закрываю "
                         "только окно, таймер не отменяю")
                     self._dismiss_shutdown_notice(game)
+                    self.stop_event.wait(1)
+                    continue
+                if self._is_phone_panel_open(game):
+                    self.unknown_since = None
+                    self._set_state(
+                        EngineState.LOADING,
+                        "Обнаружен открытый телефон/чат; закрываю клавишей "
+                        f"{self.config.phone_close_key.upper()}")
+                    self._close_phone_panel(game)
                     self.stop_event.wait(1)
                     continue
                 danger = self._matched_safety_probe(game)
@@ -929,6 +1017,32 @@ class AntiAfkEngine:
             colors.append(self.controller.pixel(game.left + x, game.top + y))
         return is_hospital_modal_pattern(*colors)
 
+    def _is_phone_panel_open(self, game: WindowInfo) -> bool:
+        colors: list[tuple[int, int, int]] = []
+        for name in (
+            "phone_left_border_probe",
+            "phone_right_border_probe",
+            "phone_screen_top_probe",
+            "phone_screen_center_probe",
+            "phone_screen_bottom_probe",
+        ):
+            x, y = self.profile.point(name, game.width, game.height)
+            colors.append(self.controller.pixel(game.left + x, game.top + y))
+        return is_phone_panel_pattern(*colors)
+
+    def _is_disconnected_screen(self, game: WindowInfo) -> bool:
+        colors: list[tuple[int, int, int]] = []
+        for name in (
+            "disconnect_modal_probe",
+            "disconnect_button_probe",
+            "disconnect_icon_probe",
+            "disconnect_outside_left_probe",
+            "disconnect_outside_right_probe",
+        ):
+            x, y = self.profile.point(name, game.width, game.height)
+            colors.append(self.controller.pixel(game.left + x, game.top + y))
+        return is_disconnected_screen_pattern(*colors)
+
     def _stop_for_hospital(self, game: WindowInfo) -> None:
         DIAGNOSTICS_DIR.mkdir(exist_ok=True)
         screenshot = DIAGNOSTICS_DIR / (
@@ -943,6 +1057,42 @@ class AntiAfkEngine:
         self._set_state(EngineState.SAFETY_STOP, self.last_error)
         self.controller.release_all()
         self.stop_event.set()
+
+    def _stop_for_disconnect(self, game: WindowInfo) -> None:
+        DIAGNOSTICS_DIR.mkdir(exist_ok=True)
+        screenshot = DIAGNOSTICS_DIR / (
+            "disconnect-stop-" + time.strftime("%Y%m%d-%H%M%S") + ".bmp")
+        try:
+            self.controller.capture_client(game, screenshot)
+            self.latest_screenshot = screenshot
+        except (OSError, ValueError):
+            logging.exception("Disconnect safety screenshot failed")
+        self.last_error = (
+            "Обнаружен Restart server / разрыв соединения. "
+            "Majestic и AntiAFK полностью завершены.")
+        self._set_state(EngineState.SAFETY_STOP, self.last_error)
+        self.controller.release_all()
+        try:
+            self.controller.terminate_window_process(game.handle)
+            logging.info("Majestic process terminated after server restart")
+        except OSError:
+            logging.exception("Could not terminate Majestic after server restart")
+        self.exit_application_requested = True
+        self.stop_event.set()
+
+    def _close_phone_panel(self, game: WindowInfo) -> bool:
+        if not self.controller.focus(game.handle):
+            self.status("Не удалось активировать игру для закрытия телефона")
+            return False
+        phone_key = virtual_key_from_name(self.config.phone_close_key)
+        self._press(phone_key)
+        if self.stop_event.wait(self._jitter(0.8)):
+            return False
+        if self._is_phone_panel_open(game):
+            self.status("Телефон/чат пока открыт; повторю без лишних нажатий")
+            return False
+        self.status("Телефон/чат закрыт")
+        return True
 
     def _raise_if_hospital(self, game: WindowInfo) -> None:
         """Stop immediately when the explicit hospital dialog is visible."""
@@ -989,14 +1139,21 @@ class AntiAfkEngine:
         if self._wait_background():
             return
 
-        ad_x = random.randint(*sorted((
-            scale_point(314, 125, game.width, game.height)[0],
-            scale_point(1881, 988, game.width, game.height)[0],
-        )))
-        ad_y = random.randint(*sorted((
-            scale_point(314, 125, game.width, game.height)[1],
-            scale_point(1881, 988, game.width, game.height)[1],
-        )))
+        # Click only the product-image centers. The former full-screen random
+        # rectangle included the advert's phone/message buttons and could open
+        # a call or chat instead of a listing.
+        safe_ad_centers = tuple(
+            (x, y)
+            for y in (210, 510, 810)
+            for x in (465, 780, 1095, 1410, 1725)
+        )
+        center_x, center_y = random.choice(safe_ad_centers)
+        ad_x, ad_y = scale_point(
+            center_x + random.randint(-35, 35),
+            center_y + random.randint(-20, 20),
+            game.width,
+            game.height,
+        )
         self.status("Маркетплейс: просмотр объявления")
         self.controller.background_click(game.handle, ad_x, ad_y)
         if self._wait_background():
@@ -1061,11 +1218,15 @@ class AntiAfkEngine:
         self.next_cycle_at = None
 
     def _return_to_world(self, game: WindowInfo) -> bool:
-        # The advert is not guaranteed to open after the random click. A fixed
-        # three-Esc sequence therefore overshot into the world whenever only
-        # marketplace + tablet were present and opened GTA's Information tab.
-        # Close the first layer, then use the marketplace detector to decide
-        # whether an advert layer was actually present.
+        if self._is_pause_menu_open(game):
+            return self._close_detected_pause_menu(game)
+        if self._is_phone_panel_open(game):
+            return self._close_phone_panel(game)
+
+        # Esc closes either the advert or marketplace. Once marketplace is no
+        # longer visible, the remaining tablet must be toggled by Insert; Esc
+        # leaves it open and opens GTA's Information tab below. A phone/chat
+        # panel is handled separately with the user-configured phone key.
         self._raise_if_hospital(game)
         self._press(VK_ESCAPE)
         if self.stop_event.wait(self._jitter(0.65)):
@@ -1073,6 +1234,8 @@ class AntiAfkEngine:
         self._raise_if_hospital(game)
         if self._is_pause_menu_open(game):
             return self._close_detected_pause_menu(game)
+        if self._is_phone_panel_open(game):
+            return self._close_phone_panel(game)
 
         if self._is_marketplace(game):
             self.status("Объявление закрыто: закрываю маркетплейс")
@@ -1083,20 +1246,18 @@ class AntiAfkEngine:
             if self._is_pause_menu_open(game):
                 return self._close_detected_pause_menu(game)
             if self._is_marketplace(game):
-                self.status(
-                    "Маркетплейс не закрылся; не отправляю лишний Esc")
+                # Rendering often needs a little longer after Esc. Wait once
+                # without sending another key before declaring failure.
+                if self.stop_event.wait(self._jitter(0.8)):
+                    return False
+            if self._is_marketplace(game):
+                self.status("Маркетплейс не закрылся; повторю цикл позже")
                 return False
-
-        # At this point exactly one tablet layer remains, regardless of whether
-        # the advert opened. Close it once and never send a speculative Esc.
-        self.status("Закрываю планшет")
-        self._press(VK_ESCAPE)
-        if self.stop_event.wait(self._jitter(0.65)):
+        self.status("Закрываю планшет клавишей INSERT")
+        self._press(TABLET_VIRTUAL_KEY)
+        if self.stop_event.wait(self._jitter(0.8)):
             return False
-        self._raise_if_hospital(game)
-        if self._is_pause_menu_open(game):
-            return self._close_detected_pause_menu(game)
-        return not self._is_marketplace(game)
+        return not self._is_marketplace(game) and not self._is_phone_panel_open(game)
 
     def _close_detected_pause_menu(self, game: WindowInfo) -> bool:
         if not self.controller.focus(game.handle):
@@ -2136,14 +2297,15 @@ class Application:
         return updated
 
     def capture_inventory_key(
-            self, parent: object, initial: str = "I") -> str | None:
+            self, parent: object, initial: str = "I",
+            title: str = "Клавиша инвентаря") -> str | None:
         """Show a modal that captures navigation and other special keys."""
         try:
             previous_grab = parent.grab_current()  # type: ignore[attr-defined]
         except self.tk.TclError:
             previous_grab = None
         window = self.tk.Toplevel(parent)
-        window.title("Клавиша инвентаря")
+        window.title(title)
         window.geometry("500x265")
         window.resizable(False, False)
         window.configure(background="#0b0f15")
@@ -2158,11 +2320,11 @@ class Application:
             window, padding=(28, 24), style="App.TFrame")
         shell.pack(fill="both", expand=True)
         self.ttk.Label(
-            shell, text="Выбор клавиши инвентаря", style="Title.TLabel",
+            shell, text=title, style="Title.TLabel",
         ).pack(anchor="w")
         self.ttk.Label(
             shell,
-            text=("Нажмите нужную клавишу на клавиатуре. Поддерживаются Tab, "
+            text=("Нажмите назначенную клавишу. Поддерживаются Tab, "
                   "Space, стрелки, Insert/Delete, F1–F12 и цифровой блок."),
             style="Subtitle.TLabel", wraplength=440,
         ).pack(anchor="w", pady=(5, 16))
@@ -2260,8 +2422,13 @@ class Application:
             logging.exception("Необработанная ошибка")
             self.set_status(f"Ошибка: {error}")
         finally:
-            self.root.after(0, lambda: self.start_button.configure(state="normal"))
-            self.root.after(0, lambda: self.stop_button.configure(state="disabled"))
+            if self.engine.exit_application_requested:
+                self.root.after(0, self.exit_app)
+            else:
+                self.root.after(
+                    0, lambda: self.start_button.configure(state="normal"))
+                self.root.after(
+                    0, lambda: self.stop_button.configure(state="disabled"))
 
     def stop(self) -> None:
         if self.engine:
@@ -2269,30 +2436,42 @@ class Application:
 
     def remote_start(self) -> BotResult:
         self.root.after(0, self.start)
-        return BotResult("Команда запуска принята.")
+        return BotResult(
+            "✅ <b>Запуск принят</b>\nAntiAFK начинает работу.",
+            parse_mode="HTML")
 
     def remote_stop(self) -> BotResult:
         self.root.after(0, self.stop)
-        return BotResult("Команда остановки принята.")
+        return BotResult(
+            "⏹ <b>Остановка принята</b>\nКлавиши будут отпущены.",
+            parse_mode="HTML")
 
     def remote_status(self) -> BotResult:
         if self.engine is None:
-            return BotResult("Состояние: остановлено")
-        return BotResult(self.engine.snapshot())
+            return BotResult(
+                "🛡 <b>AntiAFK · контроль</b>\n\n⚪️ <b>Состояние:</b> остановлено",
+                parse_mode="HTML")
+        return BotResult(self.engine.telegram_snapshot(), parse_mode="HTML")
 
     def remote_cycle(self) -> BotResult:
         if self.engine is None or not self.thread or not self.thread.is_alive():
-            return BotResult("Anti-AFK не запущен.")
+            return BotResult(
+                "⚪️ <b>AntiAFK не запущен</b>", parse_mode="HTML")
         self.engine.force_cycle()
-        return BotResult("Ближайшее ожидание будет пропущено.")
+        return BotResult(
+            "⚡ <b>Цикл запрошен</b>\nТекущее ожидание будет пропущено.",
+            parse_mode="HTML")
 
     def remote_payday(self) -> BotResult:
         if self.engine is None or not self.thread or not self.thread.is_alive():
-            return BotResult("Anti-AFK не запущен.")
+            return BotResult(
+                "⚪️ <b>AntiAFK не запущен</b>", parse_mode="HTML")
         self.engine.request_payday_check()
         return BotResult(
-            "Принудительная проверка PayDay запрошена. Она выполнится в "
-            "начале ближайшего активного цикла вместе с чтением показателей.")
+            "⏱ <b>Проверка PayDay запрошена</b>\n"
+            "Она выполнится в начале ближайшего цикла вместе с чтением "
+            "здоровья, еды и воды.",
+            parse_mode="HTML")
 
     def force_payday_check(self) -> None:
         if self.engine is None or not self.thread or not self.thread.is_alive():
@@ -2328,7 +2507,9 @@ class Application:
                 output.writestr(
                     "config.safe.json",
                     json.dumps(safe_config, ensure_ascii=False, indent=2) + "\n")
-        return BotResult("Диагностический архив сформирован.", archive)
+        return BotResult(
+            "📦 <b>Диагностика готова</b>\nАрхив прикреплён ниже.",
+            archive, "HTML")
 
     def show_telegram(self) -> None:
         if not self.config.telegram_enabled:
@@ -2494,6 +2675,7 @@ class Application:
                 ("payday_check_interval_seconds", "Интервал PayDay, сек"),
                 ("payday_menu_open_seconds", "Ожидание меню F2, сек"),
                 ("inventory_key", "Клавиша инвентаря"),
+                ("phone_close_key", "Клавиша закрытия телефона"),
                 ("unknown_state_timeout_seconds", "Таймаут неизвестного экрана, сек"),
                 ("diagnostic_capture_interval_seconds", "Интервал снимков, сек"),
                 ("emergency_hotkey_enabled", "Аварийная остановка F12"),
@@ -2567,7 +2749,7 @@ class Application:
                 else:
                     variable = self.tk.StringVar(
                         value=display_value(name, current))
-                    if name == "inventory_key":
+                    if name in ("inventory_key", "phone_close_key"):
                         control = self.ttk.Combobox(
                             tab, textvariable=variable,
                             values=INVENTORY_KEY_CHOICES,
@@ -2584,11 +2766,18 @@ class Application:
                             tab, textvariable=variable, width=38,
                             show="•" if name == "telegram_token" else "")
                     control.grid(row=row, column=1, sticky="ew", pady=3)
-                    if name == "inventory_key":
+                    if name in ("inventory_key", "phone_close_key"):
                         def capture_key(
-                                key_variable: object = variable) -> None:
+                                key_variable: object = variable,
+                                field_name: str = name) -> None:
                             selected = self.capture_inventory_key(
-                                window, str(key_variable.get()))  # type: ignore[attr-defined]
+                                window,
+                                str(key_variable.get()),  # type: ignore[attr-defined]
+                                title=(
+                                    "Клавиша инвентаря"
+                                    if field_name == "inventory_key"
+                                    else "Клавиша закрытия телефона"),
+                            )
                             if selected is not None:
                                 key_variable.set(selected)  # type: ignore[attr-defined]
                         self.ttk.Button(

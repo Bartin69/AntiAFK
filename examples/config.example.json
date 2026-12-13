@@ -20,6 +20,7 @@
   "payday_menu_open_seconds": 1.5,
   "inventory_key": "I",
   "inventory_key_confirmed": false,
+  "phone_close_key": "PAGEUP",
   "auto_login": true,
   "character_slot": 1,
   "spawn_index": 0,

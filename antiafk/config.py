@@ -57,6 +57,7 @@ class Config:
     payday_menu_open_seconds: float = 1.5
     inventory_key: str = "I"
     inventory_key_confirmed: bool = False
+    phone_close_key: str = "PAGEUP"
     auto_login: bool = True
     character_slot: int = 1
     spawn_index: int = 0
@@ -106,6 +107,10 @@ class Config:
         if not is_supported_key_name(inventory_key):
             raise ValueError(
                 "inventory_key: выберите поддерживаемую клавишу в настройках")
+        phone_close_key = self.phone_close_key.strip().upper()
+        if not is_supported_key_name(phone_close_key):
+            raise ValueError(
+                "phone_close_key: выберите поддерживаемую клавишу в настройках")
         if self.character_slot not in (1, 2, 3):
             raise ValueError("character_slot должен быть 1, 2 или 3")
         if self.spawn_index < 0:

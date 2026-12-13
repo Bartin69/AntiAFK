@@ -56,6 +56,18 @@ DEFAULT_POINTS: dict[str, tuple[int, int]] = {
     "hospital_right_button_probe": (1050, 580),
     "hospital_outside_left_probe": (690, 500),
     "hospital_outside_right_probe": (1230, 500),
+    # Phone/tablet opened on the right side (including advert chat/call UI).
+    "phone_left_border_probe": (1580, 400),
+    "phone_right_border_probe": (1880, 540),
+    "phone_screen_top_probe": (1700, 500),
+    "phone_screen_center_probe": (1700, 900),
+    "phone_screen_bottom_probe": (1700, 1000),
+    # Explicit Denver 'connection lost' modal.
+    "disconnect_modal_probe": (960, 860),
+    "disconnect_button_probe": (900, 930),
+    "disconnect_icon_probe": (710, 846),
+    "disconnect_outside_left_probe": (650, 900),
+    "disconnect_outside_right_probe": (1250, 900),
 }
 
 DEFAULT_COLORS: dict[str, tuple[int, int, int, int]] = {
