@@ -1061,33 +1061,41 @@ class AntiAfkEngine:
         self.next_cycle_at = None
 
     def _return_to_world(self, game: WindowInfo) -> bool:
-        # Ad -> marketplace -> tablet -> world. Keep a short pause between
-        # layers; sending all ESC events at once can make Majestic open its
-        # pause/map menu after the tablet has already closed.
-        for _ in range(3):
-            self._raise_if_hospital(game)
-            self._press(VK_ESCAPE)
-            if self.stop_event.wait(self._jitter(0.5)):
-                return False
-
+        # The advert is not guaranteed to open after the random click. A fixed
+        # three-Esc sequence therefore overshot into the world whenever only
+        # marketplace + tablet were present and opened GTA's Information tab.
+        # Close the first layer, then use the marketplace detector to decide
+        # whether an advert layer was actually present.
         self._raise_if_hospital(game)
-
-        # Depending on whether an advert was open, the fixed three-layer close
-        # can finish in the world or toggle the GTA map. Detect that exact map
-        # instead of relying on the occasionally missing Majestic HUD logo.
+        self._press(VK_ESCAPE)
+        if self.stop_event.wait(self._jitter(0.65)):
+            return False
+        self._raise_if_hospital(game)
         if self._is_pause_menu_open(game):
             return self._close_detected_pause_menu(game)
-        # Slow rendering can leave the advert or marketplace open after the
-        # usual three layers. Close only while the marketplace detector stays
-        # positive; an extra Esc in the world would open GTA's pause menu.
-        for _ in range(3):
-            if not self._is_marketplace(game):
-                return True
-            self.status("Маркетплейс ещё открыт: закрываю дополнительный слой")
+
+        if self._is_marketplace(game):
+            self.status("Объявление закрыто: закрываю маркетплейс")
             self._press(VK_ESCAPE)
-            if self.stop_event.wait(self._jitter(0.6)):
+            if self.stop_event.wait(self._jitter(0.65)):
                 return False
             self._raise_if_hospital(game)
+            if self._is_pause_menu_open(game):
+                return self._close_detected_pause_menu(game)
+            if self._is_marketplace(game):
+                self.status(
+                    "Маркетплейс не закрылся; не отправляю лишний Esc")
+                return False
+
+        # At this point exactly one tablet layer remains, regardless of whether
+        # the advert opened. Close it once and never send a speculative Esc.
+        self.status("Закрываю планшет")
+        self._press(VK_ESCAPE)
+        if self.stop_event.wait(self._jitter(0.65)):
+            return False
+        self._raise_if_hospital(game)
+        if self._is_pause_menu_open(game):
+            return self._close_detected_pause_menu(game)
         return not self._is_marketplace(game)
 
     def _close_detected_pause_menu(self, game: WindowInfo) -> bool:
@@ -1164,11 +1172,11 @@ class AntiAfkEngine:
         for attempt in range(1, 4):
             self._raise_if_hospital(game)
             if attempt > 1:
-                # Normalize a half-open/partially rendered overlay before the
-                # next attempt instead of blindly toggling F2 twice.
-                self._press(VK_ESCAPE)
-                if self.stop_event.wait(self._jitter(0.45)):
-                    raise RuntimeError("проверка остановлена")
+                # Never press Esc merely because OCR missed F2: if the menu did
+                # not open, that Esc opens GTA's Information/pause screen.
+                if self._is_pause_menu_open(game):
+                    if not self._close_detected_pause_menu(game):
+                        raise RuntimeError("не удалось закрыть меню паузы")
             self.status(f"Открываю меню F2, попытка {attempt}/3")
             self._press(VK_F2)
             wait = self.config.payday_menu_open_seconds + (attempt - 1) * 0.45
@@ -1351,13 +1359,11 @@ class AntiAfkEngine:
         self._press(VK_ESCAPE)
         if self.stop_event.wait(self._jitter(0.5)):
             return False
-        for _ in range(2):
-            if self._is_in_world(game):
-                return True
-            self._press(VK_ESCAPE)
-            if self.stop_event.wait(self._jitter(0.5)):
-                return False
-        return self._is_in_world(game)
+        if self._is_pause_menu_open(game):
+            return self._close_detected_pause_menu(game)
+        # One Esc is sufficient for the F2 overlay. Do not use a weak/missing
+        # HUD probe as a reason to press Esc again and open Information.
+        return True
 
     def _jitter(self, seconds: float) -> float:
         ratio = self.config.timing_jitter_ratio

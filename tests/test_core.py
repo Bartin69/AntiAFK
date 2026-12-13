@@ -341,7 +341,7 @@ class MarketplaceRecoveryTests(unittest.TestCase):
             [(7, 960, 540), (7, 1224, 167)],
         )
 
-    def test_closes_three_layers_without_opening_map_again(self) -> None:
+    def test_skips_missing_ad_layer_without_opening_pause_menu(self) -> None:
         class StopEvent:
             @staticmethod
             def wait(_seconds: float) -> bool:
@@ -355,6 +355,29 @@ class MarketplaceRecoveryTests(unittest.TestCase):
         engine._is_pause_menu_open = (  # type: ignore[method-assign]
             lambda _game: False)
         engine._is_marketplace = lambda _game: False  # type: ignore[method-assign]
+        engine._raise_if_hospital = lambda _game: None  # type: ignore[method-assign]
+        engine.status = lambda _message: None
+        game = WindowInfo(7, "game", 1920, 1080, 0, 0, True)
+
+        self.assertTrue(engine._return_to_world(game))
+        self.assertEqual(pressed, [0x1B] * 2)
+
+    def test_closes_ad_marketplace_and_tablet_when_all_are_present(self) -> None:
+        class StopEvent:
+            @staticmethod
+            def wait(_seconds: float) -> bool:
+                return False
+
+        engine = object.__new__(AntiAfkEngine)
+        engine.config = Config()
+        engine.stop_event = StopEvent()  # type: ignore[assignment]
+        pressed: list[int] = []
+        engine._press = pressed.append  # type: ignore[method-assign]
+        engine._is_pause_menu_open = (  # type: ignore[method-assign]
+            lambda _game: False)
+        marketplace_states = iter((True, False, False))
+        engine._is_marketplace = (  # type: ignore[method-assign]
+            lambda _game: next(marketplace_states))
         engine._raise_if_hospital = lambda _game: None  # type: ignore[method-assign]
         engine.status = lambda _message: None
         game = WindowInfo(7, "game", 1920, 1080, 0, 0, True)
@@ -383,7 +406,25 @@ class MarketplaceRecoveryTests(unittest.TestCase):
         game = WindowInfo(7, "game", 1920, 1080, 0, 0, True)
 
         self.assertTrue(engine._return_to_world(game))
-        self.assertEqual(pressed, [0x1B] * 4)
+        self.assertEqual(pressed, [0x1B] * 2)
+
+    def test_payday_menu_close_never_sends_speculative_second_escape(self) -> None:
+        class StopEvent:
+            @staticmethod
+            def wait(_seconds: float) -> bool:
+                return False
+
+        engine = object.__new__(AntiAfkEngine)
+        engine.config = Config()
+        engine.stop_event = StopEvent()  # type: ignore[assignment]
+        pressed: list[int] = []
+        engine._press = pressed.append  # type: ignore[method-assign]
+        engine._is_pause_menu_open = (  # type: ignore[method-assign]
+            lambda _game: False)
+        game = WindowInfo(7, "game", 1920, 1080, 0, 0, True)
+
+        self.assertTrue(engine._close_payday_menu(game))
+        self.assertEqual(pressed, [0x1B])
 
 
 class ConfigTests(unittest.TestCase):
