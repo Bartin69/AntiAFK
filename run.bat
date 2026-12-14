@@ -1,4 +1,8 @@
 @echo off
 cd /d "%~dp0"
-py -3 main.py
+if exist "dist\AntiAFK.exe" (
+  start "" "dist\AntiAFK.exe"
+  exit /b 0
+)
+cargo run --release
 if errorlevel 1 pause

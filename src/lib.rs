@@ -1,0 +1,10 @@
+pub mod config;
+pub mod detection;
+pub mod engine;
+pub mod ocr;
+pub mod paths;
+pub mod platform;
+pub mod profile;
+pub mod spawn;
+pub mod telegram;
+pub mod ui;

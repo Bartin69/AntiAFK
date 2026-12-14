@@ -14,22 +14,15 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: "3.11"
-      - name: Install dependencies
-        run: python -m pip install -r requirements.txt pyinstaller
+          toolchain: "1.95"
+      - uses: Swatinem/rust-cache@v2
       - name: Test
-        run: python -m unittest discover -s tests -v
-      - name: Build
-        run: >-
-          pyinstaller --onefile --windowed --name AntiAFK
-          --hidden-import pystray._win32
-          --hidden-import winrt.windows.globalization
-          --hidden-import winrt.windows.graphics.imaging
-          --hidden-import winrt.windows.media.ocr
-          --hidden-import winrt.windows.storage
-          main.py
+        run: cargo test --all-targets
+      - name: Build production binary
+        shell: pwsh
+        run: .\scripts\build-release.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: AntiAFK-Windows
@@ -41,15 +34,16 @@ jobs:
         with:
           generate_release_notes: true
           body: |
-            Первый публичный релиз Anti-AFK Universal.
+            Production-релиз AntiAFK на Rust.
 
             Основные возможности:
             - полный сценарий от лаунчера до маркетплейса;
-            - встроенные, пользовательские и проверочные UI-профили;
-            - обучение маршрута и семантических spawn-шаблонов;
+            - быстрый Win32-движок без Python и PyInstaller;
+            - современный интерфейс с настройками внутри приложения;
+            - встроенные и пользовательские UI-профили;
             - безопасная Telegram-привязка по одноразовому коду;
             - аварийная остановка, диагностические снимки и safety-пробы;
-            - системный трей и живой журнал.
+            - PayDay, показатели персонажа и живой журнал.
 
             Перед использованием прочитайте README и правила игрового сервера.
           files: dist/AntiAFK.exe
