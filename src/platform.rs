@@ -57,10 +57,25 @@ struct KeybdInput {
     extra: usize,
 }
 
+// INPUT contains a union whose size is determined by MOUSEINPUT, even when we
+// only send keyboard events. Keeping this member is required for the exact
+// Win32 ABI size (40 bytes on x64, 28 bytes on x86).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MouseInput {
+    dx: i32,
+    dy: i32,
+    mouse_data: u32,
+    flags: u32,
+    time: u32,
+    extra: usize,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 union InputData {
     keyboard: KeybdInput,
+    mouse: MouseInput,
 }
 
 #[repr(C)]
@@ -126,6 +141,8 @@ unsafe extern "system" {
         size: *mut u32,
     ) -> i32;
     fn CloseHandle(handle: Handle) -> i32;
+    fn GetLastError() -> u32;
+    fn SetLastError(code: u32);
     fn TerminateProcess(process: Handle, code: u32) -> i32;
     fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
 }
@@ -359,8 +376,15 @@ impl WindowsController {
                 },
             },
         };
+        unsafe { SetLastError(0) };
         if unsafe { SendInput(1, &input, size_of::<Input>() as i32) } != 1 {
-            bail!("SendInput не отправил клавишу");
+            let code = unsafe { GetLastError() };
+            if code == 5 || code == 0 {
+                bail!(
+                    "Windows заблокировала SendInput (код {code}). Запустите AntiAFK с теми же правами, что и игру"
+                );
+            }
+            bail!("SendInput не отправил клавишу (код Windows {code})");
         }
         Ok(())
     }
@@ -553,4 +577,27 @@ pub fn virtual_key(name: &str) -> Result<u16> {
 
 pub fn global_key_pressed(key: i32) -> bool {
     unsafe { GetAsyncKeyState(key) as u16 & 0x8000 != 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Input, InputData, MouseInput};
+    use std::mem::size_of;
+
+    #[test]
+    fn send_input_types_match_windows_abi() {
+        let expected_input = if cfg!(target_pointer_width = "64") {
+            40
+        } else {
+            28
+        };
+        let expected_mouse = if cfg!(target_pointer_width = "64") {
+            32
+        } else {
+            24
+        };
+        assert_eq!(size_of::<MouseInput>(), expected_mouse);
+        assert_eq!(size_of::<InputData>(), expected_mouse);
+        assert_eq!(size_of::<Input>(), expected_input);
+    }
 }
