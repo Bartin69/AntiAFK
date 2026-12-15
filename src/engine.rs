@@ -551,29 +551,26 @@ impl Runtime {
         if self.is_phone(game)? {
             return self.close_phone(game);
         }
-        self.press(VK_ESCAPE, 0.1)?;
-        self.sleep(self.jitter(0.65));
-        if self.is_pause(game)? {
-            return self.close_pause(game);
+        if !self.is_marketplace(game)? {
+            return self.is_world(game);
         }
-        if self.is_phone(game)? {
-            return self.close_phone(game);
-        }
+
+        // «Аукцион» is the marketplace root. Escape navigates inside that
+        // hierarchy and can leave the tablet open, so the marketplace app is
+        // always closed with the same icon that opens it.
+        self.status("Закрываю маркетплейс кнопкой приложения");
+        let icon = self.point(game, "marketplace_icon");
+        self.controller.click(game.handle, icon[0], icon[1])?;
+        self.sleep(self.jitter(1.0));
         if self.is_marketplace(game)? {
-            self.status("Объявление закрыто: закрываю маркетплейс");
-            self.press(VK_ESCAPE, 0.1)?;
-            self.sleep(self.jitter(0.65));
-            if self.is_marketplace(game)? {
-                self.sleep(self.jitter(0.8));
-            }
-            if self.is_marketplace(game)? {
-                return Ok(false);
-            }
+            self.status("Маркетплейс не закрылся кнопкой приложения");
+            return Ok(false);
         }
+
         self.status("Закрываю планшет клавишей INSERT");
         self.press(VK_INSERT, 0.1)?;
         self.sleep(self.jitter(0.8));
-        Ok(!self.is_marketplace(game)? && !self.is_phone(game)?)
+        Ok(!self.is_marketplace(game)? && !self.is_phone(game)? && !self.is_pause(game)?)
     }
 
     fn walk(&mut self) -> Result<bool> {
@@ -694,11 +691,16 @@ impl Runtime {
             let key = virtual_key(&self.config.inventory_key)?;
             self.press(key, 0.1)?;
             self.sleep(self.jitter(2.0));
-            let image = self.capture(game, "vitals-check-latest.bmp")?;
-            let result = ocr::best_vitals(&image);
-            let _ = self.press(key, 0.1);
+            let result = self
+                .capture(game, "vitals-check-latest.bmp")
+                .and_then(|image| ocr::best_vitals(&image));
+            let close_result = self.press(key, 0.1);
             self.sleep(self.jitter(0.5));
-            result
+            match (result, close_result) {
+                (Ok(vitals), Ok(())) => Ok(vitals),
+                (Err(error), _) => Err(error),
+                (Ok(_), Err(error)) => Err(error.context("Не удалось закрыть инвентарь")),
+            }
         })();
         match result {
             Ok(vitals) => {

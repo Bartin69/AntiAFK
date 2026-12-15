@@ -57,9 +57,8 @@ pub fn recognize_image(path: &Path, language: &str) -> Result<OcrSnapshot> {
     .context("Windows OCR не поддерживает выбранный язык")?;
     let absolute =
         fs::canonicalize(path).with_context(|| format!("Нет файла OCR: {}", path.display()))?;
-    let file =
-        StorageFile::GetFileFromPathAsync(&HSTRING::from(absolute.to_string_lossy().as_ref()))?
-            .join()?;
+    let absolute = path_for_winrt(&absolute);
+    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(absolute.as_str()))?.join()?;
     let stream = file.OpenAsync(FileAccessMode::Read)?.join()?;
     let decoder = BitmapDecoder::CreateAsync(&stream)?.join()?;
     let bitmap = decoder.GetSoftwareBitmapAsync()?.join()?;
@@ -85,6 +84,17 @@ pub fn recognize_image(path: &Path, language: &str) -> Result<OcrSnapshot> {
         }
     }
     Ok(snapshot)
+}
+
+fn path_for_winrt(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if let Some(rest) = path.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{rest}")
+    } else if let Some(rest) = path.strip_prefix("\\\\?\\") {
+        rest.to_owned()
+    } else {
+        path.into_owned()
+    }
 }
 
 pub fn find_text_center(snapshot: &OcrSnapshot, candidates: &[&str]) -> Option<[i32; 2]> {
@@ -327,6 +337,19 @@ pub fn best_vitals(path: &Path) -> Result<PlayerVitals> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removes_verbatim_prefix_for_windows_runtime() {
+        assert_eq!(
+            path_for_winrt(Path::new(r"\\?\C:\AntiAFK\diagnostics\payday.bmp")),
+            r"C:\AntiAFK\diagnostics\payday.bmp"
+        );
+        assert_eq!(
+            path_for_winrt(Path::new(r"\\?\UNC\server\share\payday.bmp")),
+            r"\\server\share\payday.bmp"
+        );
+    }
+
     #[test]
     fn parses_payday_text() {
         assert_eq!(parse_payday_minutes("Время до зарплаты 26 минут"), Some(26));
