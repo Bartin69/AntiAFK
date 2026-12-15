@@ -36,6 +36,7 @@ impl Default for UiProfile {
             ("hud_probe", [1823, 27]),
             ("marketplace_probe", [1770, 34]),
             ("marketplace_icon", [1224, 167]),
+            ("marketplace_exit", [92, 1018]),
             ("warning_probe_start", [770, 436]),
             ("warning_probe_end", [781, 439]),
             ("warning_close", [1084, 630]),
@@ -109,10 +110,23 @@ impl UiProfile {
         }
         let text = fs::read_to_string(path)
             .with_context(|| format!("Не удалось прочитать профиль {path}"))?;
-        let custom: UiProfile =
+        let mut custom: UiProfile =
             serde_json::from_str(&text).context("Некорректный профиль интерфейса")?;
+        custom.merge_missing(&default);
         custom.validate()?;
         Ok(custom)
+    }
+
+    fn merge_missing(&mut self, default: &Self) {
+        for (key, value) in &default.points {
+            self.points.entry(key.clone()).or_insert(*value);
+        }
+        for (key, value) in &default.colors {
+            self.colors.entry(key.clone()).or_insert(*value);
+        }
+        for (key, value) in &default.launcher_points {
+            self.launcher_points.entry(key.clone()).or_insert(*value);
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -152,5 +166,20 @@ impl UiProfile {
     pub fn save(&self, path: &Path) -> Result<()> {
         fs::write(path, serde_json::to_string_pretty(self)? + "\n")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UiProfile;
+
+    #[test]
+    fn upgrades_legacy_profile_with_new_points() {
+        let default = UiProfile::default();
+        let mut legacy = default.clone();
+        legacy.points.remove("marketplace_exit");
+        legacy.merge_missing(&default);
+        assert_eq!(legacy.points["marketplace_exit"], [92, 1018]);
+        assert!(legacy.validate().is_ok());
     }
 }

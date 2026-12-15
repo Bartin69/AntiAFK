@@ -555,21 +555,26 @@ impl Runtime {
             return self.is_world(game);
         }
 
-        // «Аукцион» is the marketplace root. Escape navigates inside that
-        // hierarchy and can leave the tablet open, so the marketplace app is
-        // always closed with the same icon that opens it.
-        self.status("Закрываю маркетплейс кнопкой приложения");
-        let icon = self.point(game, "marketplace_icon");
-        self.controller.click(game.handle, icon[0], icon[1])?;
-        self.sleep(self.jitter(1.0));
-        if self.is_marketplace(game)? {
-            self.status("Маркетплейс не закрылся кнопкой приложения");
+        // «Аукцион» is the marketplace root. Escape only navigates inside that
+        // hierarchy. Leave the app through its dedicated bottom-left button.
+        let exit = self.point(game, "marketplace_exit");
+        let mut closed = false;
+        for attempt in 1..=2 {
+            self.status(&format!(
+                "Закрываю маркетплейс кнопкой «Выйти», попытка {attempt}/2"
+            ));
+            self.controller.click(game.handle, exit[0], exit[1])?;
+            self.sleep(self.jitter(1.0));
+            if !self.is_marketplace(game)? {
+                closed = true;
+                break;
+            }
+        }
+        if !closed {
+            self.status("Маркетплейс не закрылся кнопкой «Выйти»");
             return Ok(false);
         }
-
-        self.status("Закрываю планшет клавишей INSERT");
-        self.press(VK_INSERT, 0.1)?;
-        self.sleep(self.jitter(0.8));
+        self.status("Маркетплейс и планшет закрыты кнопкой «Выйти»");
         Ok(!self.is_marketplace(game)? && !self.is_phone(game)? && !self.is_pause(game)?)
     }
 
