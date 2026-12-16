@@ -16,6 +16,7 @@ use std::{
 use crate::{
     config::Config,
     detection::{self, Color},
+    inventory,
     ocr::{self, PlayerVitals},
     paths,
     platform::{WindowInfo, WindowsController, virtual_key},
@@ -30,6 +31,7 @@ const VK_W: u16 = 0x57;
 const VK_A: u16 = 0x41;
 const VK_S: u16 = 0x53;
 const VK_C: u16 = 0x43;
+const VK_E: u16 = 0x45;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum EngineState {
@@ -75,6 +77,7 @@ pub struct RuntimeState {
     pub next_cycle_at: Option<Instant>,
     pub payday_status: String,
     pub vitals_status: String,
+    pub supplies_status: String,
     pub health: Option<u8>,
     pub food: Option<u8>,
     pub water: Option<u8>,
@@ -84,6 +87,8 @@ pub struct RuntimeState {
     pub latest_screenshot: Option<PathBuf>,
     #[serde(skip)]
     pub log: VecDeque<String>,
+    #[serde(skip)]
+    pub telegram_notifications: VecDeque<String>,
 }
 
 impl Default for RuntimeState {
@@ -95,6 +100,7 @@ impl Default for RuntimeState {
             next_cycle_at: None,
             payday_status: "проверка ещё не выполнялась".into(),
             vitals_status: "ещё не проверялись".into(),
+            supplies_status: "ИРП ещё не проверялся".into(),
             health: None,
             food: None,
             water: None,
@@ -102,6 +108,7 @@ impl Default for RuntimeState {
             last_error: String::new(),
             latest_screenshot: None,
             log: VecDeque::new(),
+            telegram_notifications: VecDeque::new(),
         }
     }
 }
@@ -120,6 +127,7 @@ impl RuntimeState {
         }
         lines.push(format!("Проверка PayDay: {}", self.payday_status));
         lines.push(format!("Здоровье / еда / вода: {}", self.vitals_status));
+        lines.push(format!("Питание: {}", self.supplies_status));
         if !self.last_error.is_empty() {
             lines.push(format!("Последняя ошибка: {}", self.last_error));
         }
@@ -169,6 +177,10 @@ impl RuntimeState {
                 escape_html(&self.vitals_status)
             ));
         }
+        lines.push(format!(
+            "🍽 <b>Питание:</b> {}",
+            escape_html(&self.supplies_status)
+        ));
         if !self.last_error.is_empty() {
             lines.extend([
                 String::new(),
@@ -186,6 +198,7 @@ pub struct EngineControl {
     pub stop: AtomicBool,
     pub force_cycle: AtomicBool,
     pub force_payday: AtomicBool,
+    pub force_consume: AtomicBool,
     pub running: AtomicBool,
     pub exit_application: AtomicBool,
 }
@@ -196,6 +209,7 @@ impl Default for EngineControl {
             stop: false.into(),
             force_cycle: false.into(),
             force_payday: false.into(),
+            force_consume: false.into(),
             running: false.into(),
             exit_application: false.into(),
         }
@@ -243,6 +257,10 @@ pub fn force_payday(control: &SharedControl) {
     control.force_payday.store(true, Ordering::SeqCst);
     control.force_cycle.store(true, Ordering::SeqCst);
 }
+pub fn force_consume(control: &SharedControl) {
+    control.force_consume.store(true, Ordering::SeqCst);
+    control.force_cycle.store(true, Ordering::SeqCst);
+}
 
 fn set_error(state: &SharedState, message: &str) {
     let mut state = state.lock().unwrap();
@@ -267,7 +285,14 @@ struct Runtime {
     unknown_since: Option<Instant>,
     last_capture: Option<Instant>,
     next_payday: Instant,
+    next_vitals: Instant,
     last_payday_minutes: Option<u8>,
+    ration_warning_sent: bool,
+}
+
+enum RationUse {
+    Used(Option<PlayerVitals>),
+    Empty,
 }
 
 impl Runtime {
@@ -298,7 +323,9 @@ impl Runtime {
             unknown_since: None,
             last_capture: None,
             next_payday: Instant::now(),
+            next_vitals: Instant::now(),
             last_payday_minutes: None,
+            ration_warning_sent: false,
         })
     }
 
@@ -444,6 +471,9 @@ impl Runtime {
     }
 
     fn perform_cycle(&mut self, game: &WindowInfo) -> Result<()> {
+        if self.control.force_consume.load(Ordering::SeqCst) {
+            return self.perform_forced_consumption(game);
+        }
         let categories = [
             [133, 133],
             [153, 183],
@@ -496,9 +526,15 @@ impl Runtime {
             self.marketplace_ready = false;
             return Ok(());
         }
+        if self.control.force_consume.swap(false, Ordering::SeqCst) {
+            self.step("принудительное использование ИРП");
+            self.consume_ration(game)?;
+        }
         if self.payday_due() {
             self.step("проверка PayDay и показателей персонажа");
             self.check_payday(game)?;
+        } else if self.vitals_due() {
+            self.read_vitals(game);
         }
         if !self.walk()? {
             return Ok(());
@@ -541,6 +577,29 @@ impl Runtime {
             thread::sleep(Duration::from_millis(250));
         }
         self.state.lock().unwrap().next_cycle_at = None;
+        Ok(())
+    }
+
+    fn perform_forced_consumption(&mut self, game: &WindowInfo) -> Result<()> {
+        self.control.force_consume.store(false, Ordering::SeqCst);
+        self.control.force_cycle.store(false, Ordering::SeqCst);
+        let previous = self.controller.foreground_window();
+        self.step("принудительное использование ИРП");
+        if !self.controller.focus(game.handle) {
+            self.status("Windows не разрешила активировать игру");
+            return Ok(());
+        }
+        self.sleep(self.jitter(0.8));
+        if !self.return_to_world(game)? {
+            self.marketplace_ready = false;
+            return Ok(());
+        }
+        self.consume_ration(game)?;
+        self.step("возврат в маркетплейс после еды");
+        self.marketplace_ready = self.recover_marketplace(game)?;
+        if previous != game.handle {
+            self.controller.restore_window(previous);
+        }
         Ok(())
     }
 
@@ -692,40 +751,156 @@ impl Runtime {
 
     fn read_vitals(&mut self, game: &WindowInfo) {
         self.step("чтение здоровья, еды и воды");
-        let result = (|| -> Result<PlayerVitals> {
-            let key = virtual_key(&self.config.inventory_key)?;
-            self.press(key, 0.1)?;
-            self.sleep(self.jitter(2.0));
-            let result = self
-                .capture(game, "vitals-check-latest.bmp")
-                .and_then(|image| ocr::best_vitals(&image));
-            let close_result = self.press(key, 0.1);
-            self.sleep(self.jitter(0.5));
-            match (result, close_result) {
-                (Ok(vitals), Ok(())) => Ok(vitals),
-                (Err(error), _) => Err(error),
-                (Ok(_), Err(error)) => Err(error.context("Не удалось закрыть инвентарь")),
+        self.next_vitals =
+            Instant::now() + Duration::from_secs_f64(self.config.vitals_check_interval_seconds);
+        let result = self.with_inventory(|runtime| {
+            let image = runtime.capture(game, "vitals-check-latest.bmp")?;
+            let mut vitals = ocr::best_vitals(&image)?;
+            let needs_ration = vitals.food == Some(0) || vitals.water == Some(0);
+            if runtime.config.auto_consume_enabled && needs_ration {
+                runtime.step("еда или вода равна 0 — использую ИРП");
+                match runtime.use_ration_from_open_inventory(game, Some(vitals.clone()))? {
+                    RationUse::Used(Some(updated)) => vitals = updated,
+                    RationUse::Used(None) | RationUse::Empty => {}
+                }
+            } else if !needs_ration {
+                runtime.ration_warning_sent = false;
+                runtime.state.lock().unwrap().supplies_status = "еда и вода выше 0".into();
             }
-        })();
+            Ok(vitals)
+        });
         match result {
-            Ok(vitals) => {
-                let text = format!(
-                    "здоровье {}, еда {}, вода {}",
-                    vitals.health.unwrap_or(0),
-                    vitals.food.unwrap_or(0),
-                    vitals.water.unwrap_or(0)
-                );
-                let mut state = self.state.lock().unwrap();
-                state.health = vitals.health;
-                state.food = vitals.food;
-                state.water = vitals.water;
-                state.vitals_status = text;
-                state.vitals_checked_at = Some(Instant::now());
-            }
+            Ok(vitals) => self.record_vitals(&vitals),
             Err(error) => {
                 self.state.lock().unwrap().vitals_status = format!("ошибка чтения: {error}")
             }
         }
+    }
+
+    fn consume_ration(&mut self, game: &WindowInfo) -> Result<()> {
+        let outcome =
+            self.with_inventory(|runtime| runtime.use_ration_from_open_inventory(game, None))?;
+        if let RationUse::Used(Some(vitals)) = outcome {
+            self.record_vitals(&vitals);
+        }
+        Ok(())
+    }
+
+    fn with_inventory<T>(&mut self, action: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let key = virtual_key(&self.config.inventory_key)?;
+        self.press(key, 0.1)?;
+        self.sleep(self.jitter(2.0));
+        let result = action(self);
+        let close_result = self.press(key, 0.1);
+        self.sleep(self.jitter(0.5));
+        match (result, close_result) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error.context("Не удалось закрыть инвентарь")),
+        }
+    }
+
+    fn use_ration_from_open_inventory(
+        &mut self,
+        game: &WindowInfo,
+        known_vitals: Option<PlayerVitals>,
+    ) -> Result<RationUse> {
+        let image = self.capture(game, "ration-slots-latest.bmp")?;
+        let slots = [
+            self.point(game, "ration_slot_lower"),
+            self.point(game, "ration_slot_upper"),
+        ];
+        let before = known_vitals.or_else(|| ocr::best_vitals(&image).ok());
+        let Some(slot_index) = inventory::find_ration_slot(&image, &slots)? else {
+            self.report_no_ration();
+            return Ok(RationUse::Empty);
+        };
+
+        let slot = slots[slot_index];
+        self.status(&format!(
+            "ИРП найден в {} слоте; навожу курсор и нажимаю E",
+            if slot_index == 0 {
+                "нижнем"
+            } else {
+                "верхнем"
+            }
+        ));
+        self.controller.move_mouse(game.handle, slot[0], slot[1])?;
+        self.sleep(self.jitter(0.35));
+        self.press(VK_E, 0.1)?;
+        self.status("Персонаж употребляет ИРП; ожидаю завершение");
+
+        let deadline =
+            Instant::now() + Duration::from_secs_f64(self.config.consume_wait_timeout_seconds);
+        let earliest_finish = Instant::now() + Duration::from_secs_f64(0.9);
+        let mut latest = None;
+        while !self.stopped() && Instant::now() < deadline {
+            self.sleep(0.55);
+            let check = self.capture(game, "ration-after-latest.bmp")?;
+            if let Ok(vitals) = ocr::best_vitals(&check) {
+                let changed = before.as_ref().is_none_or(|old| {
+                    vitals.food > old.food
+                        || vitals.water > old.water
+                        || (vitals.food == Some(100) && vitals.water == Some(100))
+                });
+                latest = Some(vitals);
+                if changed && Instant::now() >= earliest_finish {
+                    break;
+                }
+            }
+        }
+        self.report_ration_used(latest.as_ref());
+        Ok(RationUse::Used(latest.or(before)))
+    }
+
+    fn record_vitals(&self, vitals: &PlayerVitals) {
+        let text = format!(
+            "здоровье {}, еда {}, вода {}",
+            vitals.health.unwrap_or(0),
+            vitals.food.unwrap_or(0),
+            vitals.water.unwrap_or(0)
+        );
+        let mut state = self.state.lock().unwrap();
+        state.health = vitals.health;
+        state.food = vitals.food;
+        state.water = vitals.water;
+        state.vitals_status = text;
+        state.vitals_checked_at = Some(Instant::now());
+    }
+
+    fn report_no_ration(&mut self) {
+        let message = "Еды нет: оба слота ИРП пусты, персонаж будет тратить здоровье";
+        self.status(message);
+        let mut state = self.state.lock().unwrap();
+        state.current_step = message.into();
+        state.supplies_status = message.into();
+        if !self.ration_warning_sent {
+            state
+                .telegram_notifications
+                .push_back(format!("⚠️ <b>ИРП закончился</b>\n\n{message}"));
+        }
+        self.ration_warning_sent = true;
+    }
+
+    fn report_ration_used(&mut self, vitals: Option<&PlayerVitals>) {
+        let message = vitals.map_or_else(
+            || "ИРП использован, употребление завершено".to_owned(),
+            |value| {
+                format!(
+                    "ИРП использован: еда {}, вода {}",
+                    value.food.unwrap_or(0),
+                    value.water.unwrap_or(0)
+                )
+            },
+        );
+        self.status(&message);
+        let mut state = self.state.lock().unwrap();
+        state.current_step = message.clone();
+        state.supplies_status = message.clone();
+        state
+            .telegram_notifications
+            .push_back(format!("✅ <b>{}</b>", escape_html(&message)));
+        self.ration_warning_sent = false;
     }
 
     fn record_payday(&mut self, minutes: u8) {
@@ -744,6 +919,10 @@ impl Runtime {
     fn payday_due(&self) -> bool {
         self.control.force_payday.load(Ordering::SeqCst)
             || (self.config.payday_check_enabled && Instant::now() >= self.next_payday)
+    }
+
+    fn vitals_due(&self) -> bool {
+        Instant::now() >= self.next_vitals
     }
 
     fn auto_login(&mut self, game: &WindowInfo) -> Result<()> {

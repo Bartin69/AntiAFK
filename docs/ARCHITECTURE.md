@@ -12,6 +12,7 @@ src/main.rs
        └─ telegram.rs ── engine.rs
                             ├─ platform.rs   Win32: окна, ввод, снимки
                             ├─ detection.rs  чистые цветовые детекторы
+                            ├─ inventory.rs  распознавание двух слотов ИРП
                             ├─ ocr.rs        Windows OCR и шкалы показателей
                             ├─ profile.rs    масштабируемые UI-профили
                             └─ spawn.rs      сигнатуры точек появления

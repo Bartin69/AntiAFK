@@ -193,6 +193,9 @@ impl Bot {
                             log::warn!("Telegram update: {error:#}")
                         }
                     }
+                    if let Err(error) = self.flush_notifications() {
+                        log::warn!("Telegram notification: {error:#}");
+                    }
                 }
                 Err(error) => {
                     errors += 1;
@@ -298,6 +301,22 @@ impl Bot {
                     true,
                 )?
             }
+            "🍽 Поесть сейчас" => {
+                if self.control.running.load(Ordering::SeqCst) {
+                    engine::force_consume(&self.control);
+                    self.send(
+                        chat,
+                        "🍽 <b>Использование ИРП запрошено</b>\nОткрою инвентарь и проверю оба слота.",
+                        true,
+                    )?
+                } else {
+                    self.send(
+                        chat,
+                        "⚠️ <b>AntiAFK не запущен</b>\nСначала нажмите «Запустить».",
+                        true,
+                    )?
+                }
+            }
             "📦 Диагностика" => {
                 let archive = self.diagnostics()?;
                 self.send(chat, "📦 <b>Диагностика готова</b>", true)?;
@@ -324,6 +343,30 @@ impl Bot {
             _ => {}
         }
         Ok(())
+    }
+    fn flush_notifications(&self) -> Result<()> {
+        let Some(binding) = self.binding.lock().unwrap().clone() else {
+            return Ok(());
+        };
+        loop {
+            let message = self
+                .runtime
+                .lock()
+                .unwrap()
+                .telegram_notifications
+                .pop_front();
+            let Some(message) = message else {
+                return Ok(());
+            };
+            if let Err(error) = self.send(binding.chat_id, &message, true) {
+                self.runtime
+                    .lock()
+                    .unwrap()
+                    .telegram_notifications
+                    .push_front(message);
+                return Err(error);
+            }
+        }
     }
     fn begin_pairing(&self, chat: i64, user: i64, username: &str) -> Result<()> {
         let code = format!("{:06}", fastrand::u32(0..1_000_000));
@@ -466,7 +509,7 @@ fn send_message(
 
 fn reply_markup(show_controls: bool) -> Value {
     if show_controls {
-        json!({"keyboard":[["▶️ Запустить","⏹ Остановить"],["📊 Состояние","⚡ Цикл сейчас"],["⏱ Проверить PayDay","📦 Диагностика"],["🔐 Отвязать"]],"resize_keyboard":true,"is_persistent":true,"input_field_placeholder":"Выберите действие AntiAFK"})
+        json!({"keyboard":[["▶️ Запустить","⏹ Остановить"],["📊 Состояние","⚡ Цикл сейчас"],["🍽 Поесть сейчас","⏱ Проверить PayDay"],["📦 Диагностика","🔐 Отвязать"]],"resize_keyboard":true,"is_persistent":true,"input_field_placeholder":"Выберите действие AntiAFK"})
     } else {
         json!({"remove_keyboard": true})
     }
@@ -483,7 +526,8 @@ mod tests {
 
         let controls = reply_markup(true);
         assert_eq!(controls["keyboard"][0][0], "▶️ Запустить");
-        assert_eq!(controls["keyboard"][2][0], "⏱ Проверить PayDay");
-        assert_eq!(controls["keyboard"][3][0], "🔐 Отвязать");
+        assert_eq!(controls["keyboard"][2][0], "🍽 Поесть сейчас");
+        assert_eq!(controls["keyboard"][2][1], "⏱ Проверить PayDay");
+        assert_eq!(controls["keyboard"][3][1], "🔐 Отвязать");
     }
 }

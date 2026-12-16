@@ -52,6 +52,12 @@ fn f02() -> f64 {
 fn f600() -> f64 {
     600.0
 }
+fn f120_vitals() -> f64 {
+    120.0
+}
+fn f6() -> f64 {
+    6.0
+}
 fn f0025() -> f64 {
     0.025
 }
@@ -114,6 +120,12 @@ pub struct Config {
     pub payday_check_interval_seconds: f64,
     #[serde(default = "f15")]
     pub payday_menu_open_seconds: f64,
+    #[serde(default = "yes")]
+    pub auto_consume_enabled: bool,
+    #[serde(default = "f120_vitals")]
+    pub vitals_check_interval_seconds: f64,
+    #[serde(default = "f6")]
+    pub consume_wait_timeout_seconds: f64,
     #[serde(default = "default_inventory")]
     pub inventory_key: String,
     pub inventory_key_confirmed: bool,
@@ -199,6 +211,9 @@ impl Default for Config {
             payday_check_enabled: true,
             payday_check_interval_seconds: f600(),
             payday_menu_open_seconds: f15(),
+            auto_consume_enabled: true,
+            vitals_check_interval_seconds: f120_vitals(),
+            consume_wait_timeout_seconds: f6(),
             inventory_key: default_inventory(),
             inventory_key_confirmed: false,
             phone_close_key: default_phone(),
@@ -285,6 +300,12 @@ impl Config {
         }
         if self.payday_check_enabled && self.payday_check_interval_seconds < 60.0 {
             bail!("PayDay проверяется не чаще раза в минуту");
+        }
+        if self.vitals_check_interval_seconds < 30.0 {
+            bail!("Показатели проверяются не чаще раза в 30 секунд");
+        }
+        if !(2.0..=20.0).contains(&self.consume_wait_timeout_seconds) {
+            bail!("Ожидание употребления ИРП должно быть от 2 до 20 секунд");
         }
         if !is_supported_key_name(&self.inventory_key) {
             bail!("Некорректная клавиша инвентаря");

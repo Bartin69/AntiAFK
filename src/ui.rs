@@ -560,6 +560,27 @@ impl AntiAfkApp {
             "Ожидание меню F2, сек",
             &mut self.config.payday_menu_open_seconds,
         );
+        ui.add_space(16.0);
+        section(ui, "Еда и вода");
+        ui.checkbox(
+            &mut self.config.auto_consume_enabled,
+            "Автоматически использовать ИРП при еде или воде 0",
+        );
+        number_row(
+            ui,
+            "Интервал проверки показателей, сек",
+            &mut self.config.vitals_check_interval_seconds,
+        );
+        number_row(
+            ui,
+            "Максимальное ожидание употребления, сек",
+            &mut self.config.consume_wait_timeout_seconds,
+        );
+        ui.label(
+            RichText::new("Проверяются два слота ИРП в правом нижнем углу инвентаря.").color(MUTED),
+        );
+        ui.add_space(16.0);
+        section(ui, "Окно игры");
         ui.checkbox(
             &mut self.config.accept_any_aspect_ratio,
             "Разрешить любые пропорции окна",

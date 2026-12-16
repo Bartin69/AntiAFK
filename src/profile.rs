@@ -37,6 +37,8 @@ impl Default for UiProfile {
             ("marketplace_probe", [1770, 34]),
             ("marketplace_icon", [1224, 167]),
             ("marketplace_exit", [92, 1018]),
+            ("ration_slot_lower", [1453, 968]),
+            ("ration_slot_upper", [1453, 852]),
             ("warning_probe_start", [770, 436]),
             ("warning_probe_end", [781, 439]),
             ("warning_close", [1084, 630]),

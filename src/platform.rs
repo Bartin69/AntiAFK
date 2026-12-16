@@ -399,6 +399,14 @@ impl WindowsController {
         Ok(())
     }
 
+    pub fn move_mouse(&self, hwnd: Hwnd, x: i32, y: i32) -> Result<()> {
+        let packed = ((y as u32 & 0xffff) << 16 | (x as u32 & 0xffff)) as isize;
+        if unsafe { PostMessageW(hwnd, WM_MOUSEMOVE, 0, packed) } == 0 {
+            bail!("Не удалось навести курсор на слот ИРП");
+        }
+        Ok(())
+    }
+
     pub fn pixel(&self, x: i32, y: i32) -> Result<[u8; 3]> {
         let dc = unsafe { GetDC(0) };
         if dc == 0 {
