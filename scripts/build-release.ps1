@@ -1,19 +1,32 @@
 $ErrorActionPreference = 'Stop'
 
+function Invoke-Cargo {
+    param([Parameter(Mandatory = $true)][string[]]$CargoArguments)
+
+    & cargo @CargoArguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo $($CargoArguments -join ' ') failed with exit code $LASTEXITCODE"
+    }
+}
+
 $projectRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $projectRoot
 try {
-    $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+    $metadataJson = & cargo metadata --no-deps --format-version 1
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo metadata failed with exit code $LASTEXITCODE"
+    }
+    $metadata = $metadataJson | ConvertFrom-Json
     $package = $metadata.packages | Where-Object { $_.name -eq 'antiafk' } | Select-Object -First 1
     if (-not $package) {
         throw 'Cargo package antiafk was not found'
     }
     $version = $package.version
 
-    cargo fmt --all --check
-    cargo clippy --all-targets -- -D warnings
-    cargo test --all-targets
-    cargo build --release --locked
+    Invoke-Cargo -CargoArguments @('fmt', '--all', '--check')
+    Invoke-Cargo -CargoArguments @('clippy', '--all-targets', '--', '-D', 'warnings')
+    Invoke-Cargo -CargoArguments @('test', '--all-targets')
+    Invoke-Cargo -CargoArguments @('build', '--release', '--locked')
 
     New-Item -ItemType Directory -Path 'dist' -Force | Out-Null
     Copy-Item -LiteralPath 'target\release\antiafk.exe' -Destination 'dist\AntiAFK.exe' -Force

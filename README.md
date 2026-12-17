@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Bartin69/antiAFK/releases/latest"><img src="https://img.shields.io/github/v/release/Bartin69/antiAFK?display_name=tag&style=flat-square&color=ef174f" alt="Release"></a>
-  <a href="https://github.com/Bartin69/antiAFK/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/Bartin69/antiAFK/tests.yml?branch=main&style=flat-square&label=tests" alt="Tests"></a>
+  <a href="https://github.com/Bartin69/AntiAFK/releases/latest"><img src="https://img.shields.io/github/v/release/Bartin69/AntiAFK?display_name=tag&style=flat-square&color=ef174f" alt="Release"></a>
+  <a href="https://github.com/Bartin69/AntiAFK/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/Bartin69/AntiAFK/tests.yml?branch=main&style=flat-square&label=tests" alt="Tests"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-397dff?style=flat-square" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/runtime-Rust-df6c3b?style=flat-square" alt="Rust">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-8d99ae?style=flat-square" alt="GPL-3.0"></a>
@@ -56,7 +56,7 @@ AntiAFK автоматизирует полный повторяющийся м�
 
 ## Быстрый старт
 
-1. Откройте [последний Release](https://github.com/Bartin69/antiAFK/releases/latest).
+1. Откройте [последний Release](https://github.com/Bartin69/AntiAFK/releases/latest).
 2. Скачайте `AntiAFK-v1.0.0-windows-x64.zip` или отдельный `AntiAFK.exe`.
 3. Проверьте SHA-256 по файлу `AntiAFK.exe.sha256`.
 4. Распакуйте приложение в отдельную папку и запустите `AntiAFK.exe`.
@@ -165,7 +165,7 @@ cargo test --all-targets
 4. разрешение и режим окна игры.
 
 Сообщить об ошибке можно через
-[GitHub Issues](https://github.com/Bartin69/antiAFK/issues/new/choose). Политика
+[GitHub Issues](https://github.com/Bartin69/AntiAFK/issues/new/choose). Политика
 безопасности описана в [SECURITY.md](SECURITY.md).
 
 ## Участие в разработке

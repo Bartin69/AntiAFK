@@ -36,4 +36,4 @@
 - Закрытие приложения без оставшегося процесса в трее.
 - Распознавание карты, больницы, PayDay, инвентаря и точки появления.
 
-[1.0.0]: https://github.com/Bartin69/antiAFK/releases/tag/v1.0.0
+[1.0.0]: https://github.com/Bartin69/AntiAFK/releases/tag/v1.0.0

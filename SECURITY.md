@@ -8,7 +8,7 @@
 
 Не создавайте публичный issue с токенами, персональными данными или способом
 эксплуатации. Используйте приватный раздел
-[Security Advisories](https://github.com/Bartin69/antiAFK/security/advisories/new)
+[Security Advisories](https://github.com/Bartin69/AntiAFK/security/advisories/new)
 репозитория и приложите:
 
 - затронутую версию;

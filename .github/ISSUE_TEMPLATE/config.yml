@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
   - name: Сообщить об уязвимости
-    url: https://github.com/Bartin69/antiAFK/security/advisories/new
+    url: https://github.com/Bartin69/AntiAFK/security/advisories/new
     about: Используйте приватный Security Advisory вместо публичного issue.
