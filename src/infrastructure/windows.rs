@@ -1,3 +1,5 @@
+//! Win32 window discovery, capture, input, and process control.
+
 #![cfg(windows)]
 
 use anyhow::{Context, Result, anyhow, bail};

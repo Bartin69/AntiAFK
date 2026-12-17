@@ -1,9 +1,12 @@
+//! Native production desktop interface.
+
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Stroke, Vec2,
 };
 use std::sync::{Arc, Mutex, atomic::Ordering};
 
 use crate::{
+    app::metadata,
     config::{Config, SPECIAL_KEYS, discover_launcher},
     engine::{self, EngineControl, EngineState, RuntimeState, SharedControl, SharedState},
     telegram::TelegramService,
@@ -35,8 +38,10 @@ enum SettingsTab {
 }
 #[derive(Clone, Copy)]
 enum CaptureField {
+    Tablet,
     Inventory,
     Phone,
+    RationUse,
 }
 
 pub struct AntiAfkApp {
@@ -200,7 +205,7 @@ impl AntiAfkApp {
                     );
                     ui.add_space(10.0);
                     ui.label(
-                        RichText::new("Rust · Production build")
+                        RichText::new(format!("Rust · Production v{}", metadata::VERSION))
                             .size(11.0)
                             .color(MUTED),
                     );
@@ -483,6 +488,13 @@ impl AntiAfkApp {
         section(ui, "Назначение клавиш");
         key_row(
             ui,
+            "Планшет",
+            &mut self.config.tablet_key,
+            &mut self.capture,
+            CaptureField::Tablet,
+        );
+        key_row(
+            ui,
             "Инвентарь",
             &mut self.config.inventory_key,
             &mut self.capture,
@@ -494,6 +506,13 @@ impl AntiAfkApp {
             &mut self.config.phone_close_key,
             &mut self.capture,
             CaptureField::Phone,
+        );
+        key_row(
+            ui,
+            "Использование ИРП",
+            &mut self.config.ration_use_key,
+            &mut self.capture,
+            CaptureField::RationUse,
         );
     }
     fn timing_settings(&mut self, ui: &mut egui::Ui) {
@@ -739,8 +758,10 @@ impl AntiAfkApp {
                 && let Some(name) = egui_key_name(key, modifiers)
             {
                 match field {
+                    CaptureField::Tablet => self.config.tablet_key = name,
                     CaptureField::Inventory => self.config.inventory_key = name,
                     CaptureField::Phone => self.config.phone_close_key = name,
+                    CaptureField::RationUse => self.config.ration_use_key = name,
                 }
                 self.capture = None;
                 break;

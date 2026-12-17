@@ -1,6 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use antiafk::{paths, ui::AntiAfkApp};
+use antiafk::{app::metadata, paths, ui::AntiAfkApp};
 use eframe::egui;
 
 fn setup_logging() {
@@ -29,13 +29,13 @@ fn main() -> eframe::Result {
     }));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("AntiAFK · Majestic Control")
+            .with_title(format!("{} v{}", metadata::PRODUCT_NAME, metadata::VERSION))
             .with_inner_size([1120.0, 760.0])
             .with_min_inner_size([940.0, 640.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "AntiAFK",
+        metadata::NAME,
         options,
         Box::new(|cc| Ok(Box::new(AntiAfkApp::new(cc)))),
     )

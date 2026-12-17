@@ -1,3 +1,5 @@
+//! AntiAFK orchestration state machine and safety workflow.
+
 use anyhow::{Context, Result, bail};
 use chrono::Local;
 use serde::Serialize;
@@ -25,13 +27,11 @@ use crate::{
 };
 
 const VK_ESCAPE: u16 = 0x1b;
-const VK_INSERT: u16 = 0x2d;
 const VK_F2: u16 = 0x71;
 const VK_W: u16 = 0x57;
 const VK_A: u16 = 0x41;
 const VK_S: u16 = 0x53;
 const VK_C: u16 = 0x43;
-const VK_E: u16 = 0x45;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum EngineState {
@@ -665,8 +665,11 @@ impl Runtime {
         if !self.controller.focus(game.handle) {
             return Ok(false);
         }
-        self.status("Открываю планшет (Insert) и маркетплейс");
-        self.press(VK_INSERT, 0.1)?;
+        self.status(&format!(
+            "Открываю планшет ({}) и маркетплейс",
+            self.config.tablet_key
+        ));
+        self.press(virtual_key(&self.config.tablet_key)?, 0.1)?;
         self.sleep(self.jitter(self.config.tablet_open_seconds));
         let center = self.point(game, "screen_center");
         self.controller.click(game.handle, center[0], center[1])?;
@@ -818,16 +821,17 @@ impl Runtime {
 
         let slot = slots[slot_index];
         self.status(&format!(
-            "ИРП найден в {} слоте; навожу курсор и нажимаю E",
+            "ИРП найден в {} слоте; навожу курсор и нажимаю {}",
             if slot_index == 0 {
                 "нижнем"
             } else {
                 "верхнем"
-            }
+            },
+            self.config.ration_use_key
         ));
         self.controller.move_mouse(game.handle, slot[0], slot[1])?;
         self.sleep(self.jitter(0.35));
-        self.press(VK_E, 0.1)?;
+        self.press(virtual_key(&self.config.ration_use_key)?, 0.1)?;
         self.status("Персонаж употребляет ИРП; ожидаю завершение");
 
         let deadline =

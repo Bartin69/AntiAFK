@@ -4,7 +4,12 @@ version = "1.0.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Production Windows AntiAFK client for Majestic RP"
-license = "GPL-3.0-only"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Bartin69/antiAFK"
+homepage = "https://github.com/Bartin69/antiAFK"
+readme = "README.md"
+keywords = ["windows", "automation", "rust", "telegram", "ocr"]
+categories = ["gui"]
 
 [dependencies]
 anyhow = "1.0"

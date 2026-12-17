@@ -1,3 +1,5 @@
+//! Inventory slot recognition for automated ration consumption.
+
 use anyhow::{Context, Result};
 use image::RgbImage;
 use std::path::Path;

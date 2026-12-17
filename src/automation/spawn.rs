@@ -1,3 +1,5 @@
+//! Spawn-point template matching.
+
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::PathBuf};

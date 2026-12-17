@@ -1,3 +1,5 @@
+//! Telegram Bot API integration and secure account pairing.
+
 use anyhow::{Context, Result};
 use reqwest::blocking::{Client, multipart};
 use serde::{Deserialize, Serialize};
@@ -16,6 +18,7 @@ use std::{
 use zip::{ZipWriter, write::SimpleFileOptions};
 
 use crate::{
+    app::metadata,
     config::Config,
     engine::{self, SharedControl, SharedState},
     paths,
@@ -68,6 +71,7 @@ impl TelegramService {
         let binding = Arc::new(Mutex::new(binding));
         let client = Client::builder()
             .timeout(Duration::from_secs(40))
+            .user_agent(metadata::user_agent())
             .build()
             .ok()?;
         let token = config.telegram_token.clone();

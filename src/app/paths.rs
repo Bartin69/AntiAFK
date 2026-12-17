@@ -1,3 +1,5 @@
+//! Application data and diagnostic path resolution.
+
 use std::path::PathBuf;
 
 pub fn app_dir() -> PathBuf {

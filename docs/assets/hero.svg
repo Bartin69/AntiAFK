@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="360" viewBox="0 0 1200 360" role="img" aria-labelledby="title desc">
+  <title id="title">AntiAFK Majestic Control</title>
+  <desc id="desc">Production Windows automation client written in Rust</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#090d13"/>
+      <stop offset="1" stop-color="#171d28"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ef174f"/>
+      <stop offset="1" stop-color="#ff4f7b"/>
+    </linearGradient>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="18"/>
+    </filter>
+  </defs>
+  <rect width="1200" height="360" rx="28" fill="url(#bg)"/>
+  <circle cx="1050" cy="40" r="190" fill="#ef174f" opacity=".12" filter="url(#glow)"/>
+  <circle cx="1120" cy="300" r="130" fill="#397dff" opacity=".10" filter="url(#glow)"/>
+  <rect x="72" y="70" width="88" height="88" rx="24" fill="url(#accent)"/>
+  <text x="116" y="132" text-anchor="middle" fill="#fff" font-family="Segoe UI, Arial, sans-serif" font-size="52" font-weight="700">A</text>
+  <text x="190" y="116" fill="#f4f6fb" font-family="Segoe UI, Arial, sans-serif" font-size="48" font-weight="700">AntiAFK</text>
+  <text x="192" y="151" fill="#ef174f" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="700" letter-spacing="3">MAJESTIC CONTROL</text>
+  <text x="74" y="222" fill="#aab3c2" font-family="Segoe UI, Arial, sans-serif" font-size="23">Нативная автоматизация игровой сессии для Windows</text>
+  <g font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="600">
+    <rect x="74" y="265" width="116" height="38" rx="19" fill="#242c39"/><text x="132" y="290" text-anchor="middle" fill="#ff527d">RUST</text>
+    <rect x="204" y="265" width="138" height="38" rx="19" fill="#242c39"/><text x="273" y="290" text-anchor="middle" fill="#dce2eb">WINDOWS</text>
+    <rect x="356" y="265" width="142" height="38" rx="19" fill="#242c39"/><text x="427" y="290" text-anchor="middle" fill="#dce2eb">TELEGRAM</text>
+    <rect x="512" y="265" width="96" height="38" rx="19" fill="#242c39"/><text x="560" y="290" text-anchor="middle" fill="#dce2eb">OCR</text>
+  </g>
+  <g transform="translate(820 102)">
+    <rect width="294" height="156" rx="20" fill="#111722" stroke="#2b3443"/>
+    <circle cx="34" cy="36" r="8" fill="#37c78b"/>
+    <text x="56" y="42" fill="#f4f6fb" font-family="Segoe UI, Arial, sans-serif" font-size="17" font-weight="600">Production ready</text>
+    <path d="M34 79h226" stroke="#2b3443"/>
+    <text x="34" y="108" fill="#aab3c2" font-family="Segoe UI, Arial, sans-serif" font-size="15">Safety stops · Diagnostics</text>
+    <text x="34" y="134" fill="#aab3c2" font-family="Segoe UI, Arial, sans-serif" font-size="15">PayDay · Vitals · Auto-ration</text>
+  </g>
+</svg>

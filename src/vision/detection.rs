@@ -1,3 +1,5 @@
+//! Pure color-pattern detectors for game UI safety states.
+
 pub type Color = [u8; 3];
 
 fn max(c: Color) -> u8 {

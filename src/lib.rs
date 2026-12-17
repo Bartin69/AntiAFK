@@ -1,11 +1,16 @@
-pub mod config;
-pub mod detection;
-pub mod engine;
-pub mod inventory;
-pub mod ocr;
-pub mod paths;
-pub mod platform;
-pub mod profile;
-pub mod spawn;
-pub mod telegram;
-pub mod ui;
+//! AntiAFK application library.
+//!
+//! The implementation is grouped by responsibility. Compatibility re-exports
+//! keep the public module paths stable for the desktop binary and integrations.
+
+pub mod app;
+pub mod automation;
+pub mod infrastructure;
+pub mod presentation;
+pub mod vision;
+
+pub use app::{config, paths};
+pub use automation::{engine, inventory, spawn};
+pub use infrastructure::{telegram, windows as platform};
+pub use presentation::ui;
+pub use vision::{detection, ocr, profile};

@@ -1,3 +1,5 @@
+//! Resolution-independent UI coordinate profiles.
+
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::Path};

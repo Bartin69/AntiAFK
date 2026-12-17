@@ -1,3 +1,5 @@
+//! Persistent application configuration and validation.
+
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
@@ -70,8 +72,14 @@ fn yes() -> bool {
 fn default_inventory() -> String {
     "I".into()
 }
+fn default_tablet() -> String {
+    "INSERT".into()
+}
 fn default_phone() -> String {
     "PAGEUP".into()
+}
+fn default_ration_use() -> String {
+    "E".into()
 }
 fn builtin() -> String {
     "builtin".into()
@@ -126,11 +134,15 @@ pub struct Config {
     pub vitals_check_interval_seconds: f64,
     #[serde(default = "f6")]
     pub consume_wait_timeout_seconds: f64,
+    #[serde(default = "default_tablet")]
+    pub tablet_key: String,
     #[serde(default = "default_inventory")]
     pub inventory_key: String,
     pub inventory_key_confirmed: bool,
     #[serde(default = "default_phone")]
     pub phone_close_key: String,
+    #[serde(default = "default_ration_use")]
+    pub ration_use_key: String,
     #[serde(default = "yes")]
     pub auto_login: bool,
     #[serde(default = "one")]
@@ -214,9 +226,11 @@ impl Default for Config {
             auto_consume_enabled: true,
             vitals_check_interval_seconds: f120_vitals(),
             consume_wait_timeout_seconds: f6(),
+            tablet_key: default_tablet(),
             inventory_key: default_inventory(),
             inventory_key_confirmed: false,
             phone_close_key: default_phone(),
+            ration_use_key: default_ration_use(),
             auto_login: true,
             character_slot: 1,
             spawn_index: 0,
@@ -307,11 +321,15 @@ impl Config {
         if !(2.0..=20.0).contains(&self.consume_wait_timeout_seconds) {
             bail!("Ожидание употребления ИРП должно быть от 2 до 20 секунд");
         }
-        if !is_supported_key_name(&self.inventory_key) {
-            bail!("Некорректная клавиша инвентаря");
-        }
-        if !is_supported_key_name(&self.phone_close_key) {
-            bail!("Некорректная клавиша телефона");
+        for (label, key) in [
+            ("планшета", &self.tablet_key),
+            ("инвентаря", &self.inventory_key),
+            ("телефона", &self.phone_close_key),
+            ("использования ИРП", &self.ration_use_key),
+        ] {
+            if !is_supported_key_name(key) {
+                bail!("Некорректная клавиша {label}");
+            }
         }
         if !(1..=3).contains(&self.character_slot) {
             bail!("Персонаж должен быть 1, 2 или 3");
@@ -451,7 +469,12 @@ mod tests {
 
     #[test]
     fn validates_defaults_and_special_keys() {
-        Config::default().validate().unwrap();
+        let config = Config::default();
+        config.validate().unwrap();
+        assert_eq!(config.tablet_key, "INSERT");
+        assert_eq!(config.inventory_key, "I");
+        assert_eq!(config.phone_close_key, "PAGEUP");
+        assert_eq!(config.ration_use_key, "E");
         assert!(is_supported_key_name("TAB"));
         assert!(is_supported_key_name("pageup"));
         assert!(!is_supported_key_name("SPACE BAR"));
@@ -475,5 +498,7 @@ mod tests {
         let config: Config = serde_json::from_value(value).unwrap();
         assert!(config.spawn_priority.is_empty());
         assert!(config.safety_probes.is_empty());
+        assert_eq!(config.tablet_key, "INSERT");
+        assert_eq!(config.ration_use_key, "E");
     }
 }

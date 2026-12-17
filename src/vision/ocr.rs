@@ -1,3 +1,5 @@
+//! Windows Runtime OCR and player-vitals extraction.
+
 use anyhow::{Context, Result, bail};
 use image::{DynamicImage, GrayImage, ImageBuffer, Luma, imageops::FilterType};
 use regex::Regex;
