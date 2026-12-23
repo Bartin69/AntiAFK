@@ -124,6 +124,7 @@ unsafe extern "system" {
     fn SetForegroundWindow(hwnd: Hwnd) -> i32;
     fn GetForegroundWindow() -> Hwnd;
     fn SendInput(count: u32, input: *const Input, size: i32) -> u32;
+    fn SetCursorPos(x: i32, y: i32) -> i32;
     fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
     fn PostMessageW(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> i32;
     fn GetDC(hwnd: Hwnd) -> Hdc;
@@ -402,10 +403,15 @@ impl WindowsController {
     }
 
     pub fn move_mouse(&self, hwnd: Hwnd, x: i32, y: i32) -> Result<()> {
-        let packed = ((y as u32 & 0xffff) << 16 | (x as u32 & 0xffff)) as isize;
-        if unsafe { PostMessageW(hwnd, WM_MOUSEMOVE, 0, packed) } == 0 {
-            bail!("Не удалось навести курсор на слот ИРП");
+        let mut screen = Point { x, y };
+        if unsafe { ClientToScreen(hwnd, &mut screen) } == 0 {
+            bail!("Не удалось преобразовать координаты слота ИРП");
         }
+        if unsafe { SetCursorPos(screen.x, screen.y) } == 0 {
+            bail!("Не удалось физически навести курсор на слот ИРП");
+        }
+        let packed = ((y as u32 & 0xffff) << 16 | (x as u32 & 0xffff)) as isize;
+        unsafe { PostMessageW(hwnd, WM_MOUSEMOVE, 0, packed) };
         Ok(())
     }
 
