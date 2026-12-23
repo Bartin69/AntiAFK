@@ -280,12 +280,15 @@ impl AntiAfkApp {
         ui.add_space(16.0);
         let payday_display = if state.payday_status == "проверка ещё не выполнялась"
         {
-            "Не проверялся"
+            format!("Собрано: {}\nНе проверялся", state.paydays_collected)
         } else {
-            state.payday_status.as_str()
+            format!(
+                "Собрано: {}\n{}",
+                state.paydays_collected, state.payday_status
+            )
         };
         ui.columns(4, |columns| {
-            metric(&mut columns[0], "PAYDAY", "₽", payday_display, ACCENT);
+            metric(&mut columns[0], "PAYDAY", "₽", &payday_display, ACCENT);
             metric(
                 &mut columns[1],
                 "ЗДОРОВЬЕ",
