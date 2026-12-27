@@ -1,16 +1,9 @@
 //! Inventory slot recognition for automated ration consumption.
 
-use anyhow::{Context, Result};
 use image::RgbImage;
-use std::path::Path;
 
-pub fn find_ration_slot(path: &Path, slots: &[[i32; 2]]) -> Result<Option<usize>> {
-    let image = image::open(path)
-        .with_context(|| format!("Не удалось открыть {}", path.display()))?
-        .to_rgb8();
-    Ok(slots
-        .iter()
-        .position(|center| ration_score(&image, *center) >= 0.08))
+pub fn ration_slots(image: &RgbImage, slots: [[i32; 2]; 2]) -> [bool; 2] {
+    slots.map(|center| ration_score(image, center) >= 0.08)
 }
 
 fn ration_score(image: &RgbImage, center: [i32; 2]) -> f64 {

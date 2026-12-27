@@ -57,7 +57,7 @@ AntiAFK автоматизирует полный повторяющийся м�
 ## Быстрый старт
 
 1. Откройте [последний Release](https://github.com/Bartin69/AntiAFK/releases/latest).
-2. Скачайте `AntiAFK-v1.0.0-windows-x64.zip` или отдельный `AntiAFK.exe`.
+2. Скачайте ZIP для Windows x64 или отдельный `AntiAFK.exe`.
 3. Проверьте SHA-256 по файлу `AntiAFK.exe.sha256`.
 4. Распакуйте приложение в отдельную папку и запустите `AntiAFK.exe`.
 5. В **Настройки → Основное** задайте клавиши инвентаря и телефона.
@@ -153,7 +153,7 @@ cargo test --all-targets
 
 - `AntiAFK.exe`;
 - `AntiAFK.exe.sha256`;
-- `AntiAFK-v1.0.0-windows-x64.zip`.
+- `AntiAFK-v<версия>-windows-x64.zip`.
 
 ## Диагностика и поддержка
 
