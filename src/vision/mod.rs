@@ -3,3 +3,4 @@
 pub mod detection;
 pub mod ocr;
 pub mod profile;
+pub mod vitals;

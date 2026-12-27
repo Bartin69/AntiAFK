@@ -1,7 +1,7 @@
 //! Windows Runtime OCR and player-vitals extraction.
 
-use anyhow::{Context, Result, bail};
-use image::{DynamicImage, GrayImage, ImageBuffer, Luma, imageops::FilterType};
+use anyhow::{Context, Result};
+use image::{DynamicImage, GrayImage, Luma, RgbImage, imageops::FilterType};
 use regex::Regex;
 use std::{fs, path::Path};
 use windows::{
@@ -165,143 +165,63 @@ pub fn parse_payday_snapshot(snapshot: &OcrSnapshot) -> Option<u8> {
         .map(|item| item.1)
 }
 
-pub fn parse_vitals_bars_image(path: &Path) -> Result<Option<PlayerVitals>> {
-    let source = image::open(path)
-        .with_context(|| format!("Не удалось открыть {}", path.display()))?
-        .to_rgb8();
-    let (width, height) = source.dimensions();
-    let left = (812.0 * width as f64 / 1920.0).round() as u32;
-    let right = (1099.0 * width as f64 / 1920.0).round() as u32;
-    if right <= left {
-        return Ok(None);
-    }
-    let fields = [("food", 494u32), ("water", 521u32), ("health", 548u32)];
-    let mut values = [0u8; 3];
-    for (field_index, (field, reference_y)) in fields.iter().enumerate() {
-        let y = (*reference_y as f64 * height as f64 / 1080.0).round() as u32;
-        if y >= height {
-            return Ok(None);
-        }
-        let fill = |[r, g, b]: [u8; 3]| match *field {
-            "food" => r >= 170 && g >= 105 && b <= 120,
-            "water" => b >= 160 && g >= 95 && r <= 130,
-            _ => r >= 170 && g <= 130 && b <= 130,
-        };
-        let neutral = |[r, g, b]: [u8; 3]| {
-            r.max(g).max(b) - r.min(g).min(b) <= 16
-                && (30..=105).contains(&((r as u16 + g as u16 + b as u16) / 3))
-        };
-        let colors: Vec<[u8; 3]> = (left..=right).map(|x| source.get_pixel(x, y).0).collect();
-        if colors.iter().filter(|c| fill(**c) || neutral(**c)).count() as f64
-            / (colors.len() as f64)
-            < 0.88
-        {
-            return Ok(None);
-        }
-        let last = colors
-            .iter()
-            .rposition(|c| fill(*c))
-            .map_or(0, |index| index + 1);
-        values[field_index] = ((last as f64 / colors.len() as f64 * 100.0).round() as u8).min(100);
-    }
-
-    // Verify the bar result with the printed digits. A missed digit does not
-    // invalidate a reliable bar, while a large mismatch is recorded in logs.
-    let mut digits = [None; 3];
-    let digit_pattern = Regex::new(r"\b(100|[0-9]{1,2})\b").expect("valid digit regex");
-    let temp_root = std::env::temp_dir().join(format!("antiafk-vitals-{}", fastrand::u64(..)));
-    fs::create_dir_all(&temp_root)?;
-    for (index, (_, reference_y)) in fields.iter().enumerate() {
-        let x0 = (1120.0 * width as f64 / 1920.0).round() as u32;
-        let x1 = (1146.0 * width as f64 / 1920.0).round() as u32;
-        let y0 = ((*reference_y - 10) as f64 * height as f64 / 1080.0).round() as u32;
-        let y1 = ((*reference_y + 10) as f64 * height as f64 / 1080.0).round() as u32;
-        if x1 <= width && y1 <= height && x1 > x0 && y1 > y0 {
-            let glyph = image::imageops::crop_imm(&source, x0, y0, x1 - x0, y1 - y0).to_image();
-            let gray = DynamicImage::ImageRgb8(glyph).to_luma8();
-            let resized = image::imageops::resize(&gray, 312, 240, FilterType::Lanczos3);
-            let mut canvas: GrayImage = ImageBuffer::from_pixel(1200, 720, Luma([0]));
-            image::imageops::overlay(&mut canvas, &resized, 444, 240);
-            let digit_path = temp_root.join(format!("digit-{index}.png"));
-            canvas.save(&digit_path)?;
-            if let Ok(snapshot) = recognize_image(&digit_path, "en-US") {
-                digits[index] = digit_pattern
-                    .captures(&snapshot.text)
-                    .and_then(|c| c.get(1))
-                    .and_then(|m| m.as_str().parse::<u8>().ok());
+pub fn best_vitals(source: &RgbImage, rows: [u32; 3]) -> PlayerVitals {
+    let readings = super::vitals::read_bars(source, rows);
+    let mut values = readings.map(|reading| reading.map(|(value, _)| value));
+    // Digits refine a visible track. Don't associate unrelated inventory
+    // numbers with a hidden track when a tooltip covers it.
+    if readings.iter().any(Option::is_some) {
+        let temp = std::env::temp_dir().join(format!("antiafk-vitals-{}", fastrand::u64(..)));
+        if fs::create_dir(&temp).is_ok() {
+            for (index, reading) in readings.into_iter().enumerate() {
+                if let Some((bar, row)) = reading
+                    && let Some(digit) = read_vital_digit(source, row, &temp.join("digit.png"))
+                    && digit.abs_diff(bar) <= 2
+                    && (digit == 0) == (bar == 0)
+                {
+                    values[index] = Some(digit);
+                }
             }
+            let _ = fs::remove_dir_all(&temp);
         }
     }
-    let _ = fs::remove_dir_all(&temp_root);
-    for index in 0..3 {
-        if let Some(digit) = digits[index] {
-            if digit.abs_diff(values[index]) <= 2 {
-                values[index] = digit;
-            } else {
-                log::warn!("Vitals mismatch: bar={}, digit={}", values[index], digit);
-            }
-        }
-    }
-    Ok(Some(PlayerVitals {
-        food: Some(values[0]),
-        water: Some(values[1]),
-        health: Some(values[2]),
-    }))
+    player_vitals(values)
 }
 
-pub fn parse_vitals_snapshot(snapshot: &OcrSnapshot) -> PlayerVitals {
-    let aliases = [
-        (
-            "health",
-            ["здоровье", "health", "hp", "3aopobbe", "zaopobbe"],
-        ),
-        ("food", ["еда", "голод", "сытость", "food", "hunger"]),
-        ("water", ["вода", "жажда", "water", "thirst", "boaa"]),
-    ];
-    let numeric: Vec<(&OcrWord, u8)> = snapshot
-        .words
-        .iter()
-        .filter_map(|word| {
-            let text = word.text.trim().trim_end_matches('%');
-            text.parse::<u8>()
-                .ok()
-                .filter(|v| *v <= 100)
-                .map(|v| (word, v))
-        })
-        .collect();
-    let mut result = PlayerVitals::default();
-    for (field, words) in aliases {
-        let Some(label) = snapshot.words.iter().find(|word| {
-            let actual = normalize(&word.text);
-            words.iter().any(|candidate| {
-                actual == normalize(candidate) || actual.contains(&normalize(candidate))
-            })
-        }) else {
-            continue;
-        };
-        let [lx, ly] = label.center();
-        let value = numeric
-            .iter()
-            .filter_map(|(word, value)| {
-                let [x, y] = word.center();
-                let dx = x - lx;
-                let dy = y - ly;
-                ((dy.abs() <= label.height.max(word.height) * 2 && (-80..=280).contains(&dx))
-                    || (dx.abs() <= 180 && (-45..=130).contains(&dy)))
-                .then_some((
-                    dx.abs() + dy.abs() * 2 + if dx < -10 { 80 } else { 0 },
-                    *value,
-                ))
-            })
-            .min_by_key(|item| item.0)
-            .map(|item| item.1);
-        match field {
-            "health" => result.health = value,
-            "food" => result.food = value,
-            _ => result.water = value,
-        }
+pub fn vitals_from_bars(source: &RgbImage, rows: [u32; 3]) -> PlayerVitals {
+    player_vitals(
+        super::vitals::read_bars(source, rows).map(|reading| reading.map(|(value, _)| value)),
+    )
+}
+
+fn player_vitals([food, water, health]: [Option<u8>; 3]) -> PlayerVitals {
+    PlayerVitals {
+        health,
+        food,
+        water,
     }
-    result
+}
+
+fn read_vital_digit(source: &RgbImage, row: u32, path: &Path) -> Option<u8> {
+    let x0 = super::vitals::x(source, 1115);
+    let x1 = super::vitals::x(source, 1150);
+    let radius = (10 * source.height() / 1080).max(4);
+    let glyph = image::imageops::crop_imm(source, x0, row - radius, x1 - x0, radius * 2);
+    let mut gray = DynamicImage::ImageRgb8(glyph.to_image()).to_luma8();
+    for pixel in gray.pixels_mut() {
+        pixel.0[0] = if pixel.0[0] >= 175 { 0 } else { 255 };
+    }
+    let resized = image::imageops::resize(&gray, 210, 120, FilterType::Lanczos3);
+    let mut canvas = GrayImage::from_pixel(234, 144, Luma([255]));
+    image::imageops::overlay(&mut canvas, &resized, 12, 12);
+    canvas.save(path).ok()?;
+    recognize_image(path, "en-US")
+        .ok()?
+        .text
+        .trim()
+        .parse::<u8>()
+        .ok()
+        .filter(|value| *value <= 100)
 }
 
 fn normalize(value: &str) -> String {
@@ -311,29 +231,6 @@ fn normalize(value: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-pub fn best_vitals(path: &Path) -> Result<PlayerVitals> {
-    if let Some(vitals) = parse_vitals_bars_image(path)?
-        && vitals.complete()
-    {
-        return Ok(vitals);
-    }
-    let russian = recognize_image(path, "ru-RU")
-        .map(|v| parse_vitals_snapshot(&v))
-        .unwrap_or_default();
-    let english = recognize_image(path, "en-US")
-        .map(|v| parse_vitals_snapshot(&v))
-        .unwrap_or_default();
-    let result = PlayerVitals {
-        health: russian.health.or(english.health),
-        food: russian.food.or(english.food),
-        water: russian.water.or(english.water),
-    };
-    if !result.complete() {
-        bail!("инвентарь не открылся или не распознаны все три поля");
-    }
-    Ok(result)
 }
 
 #[cfg(test)]
