@@ -4,7 +4,7 @@
 [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии следуют
 [Semantic Versioning](https://semver.org/lang/ru/).
 
-## [Unreleased]
+## [1.0.2] — 2026-12-28
 
 ### Исправлено
 
@@ -63,3 +63,4 @@
 
 [1.0.0]: https://github.com/Bartin69/AntiAFK/releases/tag/v1.0.0
 [1.0.1]: https://github.com/Bartin69/AntiAFK/releases/tag/v1.0.1
+[1.0.2]: https://github.com/Bartin69/AntiAFK/releases/tag/v1.0.2
