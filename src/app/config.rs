@@ -88,6 +88,30 @@ fn templates() -> String {
     "spawn_templates.json".into()
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VitalsLayout {
+    #[default]
+    Standard,
+    CortezRonin,
+}
+
+impl VitalsLayout {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Стандартный Majestic RP",
+            Self::CortezRonin => "Cortez Redux Ronin Project",
+        }
+    }
+
+    pub fn alternate(self) -> Self {
+        match self {
+            Self::Standard => Self::CortezRonin,
+            Self::CortezRonin => Self::Standard,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -130,6 +154,7 @@ pub struct Config {
     pub payday_menu_open_seconds: f64,
     #[serde(default = "yes")]
     pub auto_consume_enabled: bool,
+    pub vitals_layout: VitalsLayout,
     #[serde(default = "f120_vitals")]
     pub vitals_check_interval_seconds: f64,
     #[serde(default = "f6")]
@@ -224,6 +249,7 @@ impl Default for Config {
             payday_check_interval_seconds: f600(),
             payday_menu_open_seconds: f15(),
             auto_consume_enabled: true,
+            vitals_layout: VitalsLayout::default(),
             vitals_check_interval_seconds: f120_vitals(),
             consume_wait_timeout_seconds: f6(),
             tablet_key: default_tablet(),
@@ -500,5 +526,17 @@ mod tests {
         assert!(config.safety_probes.is_empty());
         assert_eq!(config.tablet_key, "INSERT");
         assert_eq!(config.ration_use_key, "E");
+    }
+
+    #[test]
+    fn persists_vitals_layout_and_defaults_for_existing_configs() {
+        let legacy: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.vitals_layout, VitalsLayout::Standard);
+        let new: Config = serde_json::from_str(r#"{"vitals_layout":"cortez_ronin"}"#).unwrap();
+        assert_eq!(new.vitals_layout, VitalsLayout::CortezRonin);
+        assert_eq!(
+            serde_json::to_value(new).unwrap()["vitals_layout"],
+            "cortez_ronin"
+        );
     }
 }

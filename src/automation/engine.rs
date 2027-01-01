@@ -24,7 +24,7 @@ use crate::{
     platform::{WindowInfo, WindowsController, virtual_key},
     profile::UiProfile,
     spawn::{SpawnTemplates, sample_signature},
-    vision::vitals,
+    vision::vitals::InventoryIndicators,
 };
 
 const VK_ESCAPE: u16 = 0x1b;
@@ -784,15 +784,15 @@ impl Runtime {
         self.next_vitals =
             Instant::now() + Duration::from_secs_f64(self.config.vitals_check_interval_seconds);
         let mut read = false;
-        let result = self.with_inventory(game, "vitals-check-latest.bmp", |runtime, image, rows| {
-            let vitals = ocr::best_vitals(image, rows);
+        let result = self.with_inventory(game, "vitals-check-latest.bmp", |runtime, image, indicators| {
+            let vitals = ocr::best_vitals(image, indicators);
             runtime.record_vitals(&vitals);
             read = true;
             if runtime.config.auto_consume_enabled
                 && (vitals.food == Some(0) || vitals.water == Some(0))
             {
                 runtime.step("еда или вода равна 0 — использую ИРП");
-                runtime.use_ration_from_open_inventory(game, image, rows)?;
+                runtime.use_ration_from_open_inventory(game, image, indicators)?;
             } else if matches!((vitals.food, vitals.water), (Some(food), Some(water)) if food > 0 && water > 0) {
                 runtime.ration_warning_sent = false;
                 runtime.state.lock().unwrap().supplies_status = "еда и вода выше 0".into();
@@ -815,11 +815,14 @@ impl Runtime {
     }
 
     fn consume_ration(&mut self, game: &WindowInfo) {
-        let result =
-            self.with_inventory(game, "ration-slots-latest.bmp", |runtime, image, rows| {
-                runtime.record_vitals(&ocr::best_vitals(image, rows));
-                runtime.use_ration_from_open_inventory(game, image, rows)
-            });
+        let result = self.with_inventory(
+            game,
+            "ration-slots-latest.bmp",
+            |runtime, image, indicators| {
+                runtime.record_vitals(&ocr::best_vitals(image, indicators));
+                runtime.use_ration_from_open_inventory(game, image, indicators)
+            },
+        );
         if let Err(error) = result {
             self.report_ration_unconfirmed(&format!("Не удалось использовать ИРП: {error}"));
         }
@@ -829,12 +832,17 @@ impl Runtime {
         &mut self,
         game: &WindowInfo,
         diagnostic: &str,
-        action: impl FnOnce(&mut Self, &image::RgbImage, [u32; 3]) -> Result<()>,
+        action: impl FnOnce(&mut Self, &image::RgbImage, InventoryIndicators) -> Result<()>,
     ) -> Result<()> {
         self.require_game_focus(game)?;
         let key = virtual_key(&self.config.inventory_key)?;
+        let layout = self.config.vitals_layout;
+        let inventory_open = |image: &image::RgbImage| {
+            InventoryIndicators::locate(image, layout).is_some()
+                || InventoryIndicators::locate(image, layout.alternate()).is_some()
+        };
         let initial = self.inventory_frame(game, diagnostic)?;
-        let mut open = vitals::inventory_rows(&initial).is_some();
+        let mut open = inventory_open(&initial);
         if !open {
             self.press(key, 0.12)?;
             for _ in 0..8 {
@@ -843,7 +851,7 @@ impl Runtime {
                     break;
                 }
                 let image = self.inventory_frame(game, diagnostic)?;
-                if vitals::inventory_rows(&image).is_some() {
+                if inventory_open(&image) {
                     open = true;
                     break;
                 }
@@ -857,13 +865,14 @@ impl Runtime {
             self.park_inventory_cursor(game)?;
             self.sleep(0.4);
             let image = self.inventory_frame(game, diagnostic)?;
-            let rows = vitals::inventory_rows(&image).context("инвентарь закрылся до чтения")?;
-            action(self, &image, rows)
+            let indicators = InventoryIndicators::locate(&image, layout)
+                .with_context(|| format!("не найдены показатели профиля «{}»", layout.label()))?;
+            action(self, &image, indicators)
         })();
         let close = (|| {
             self.require_game_focus(game)?;
             let image = self.inventory_frame(game, "inventory-close-latest.bmp")?;
-            if vitals::inventory_rows(&image).is_some() {
+            if inventory_open(&image) {
                 self.press(key, 0.12)?;
                 self.sleep(0.4);
             }
@@ -894,7 +903,7 @@ impl Runtime {
         &mut self,
         game: &WindowInfo,
         image: &image::RgbImage,
-        rows: [u32; 3],
+        indicators: InventoryIndicators,
     ) -> Result<()> {
         let slots = [
             self.point(game, "ration_slot_lower"),
@@ -905,7 +914,7 @@ impl Runtime {
             self.report_no_ration();
             return Ok(());
         };
-        let before = ocr::vitals_from_bars(image, rows);
+        let before = ocr::vitals_from_fill(image, indicators);
         if before.food.is_none() || before.water.is_none() {
             bail!("шкалы еды и воды должны быть видны перед использованием");
         }
@@ -950,16 +959,18 @@ impl Runtime {
                 self.sleep(0.45);
                 self.require_game_focus(game)?;
                 let check = self.inventory_frame(game, "ration-after-latest.bmp")?;
-                let Some(rows) = vitals::inventory_rows(&check) else {
+                let Some(indicators) =
+                    InventoryIndicators::locate(&check, self.config.vitals_layout)
+                else {
                     slot_present = None;
                     growth_seen = false;
                     continue;
                 };
                 slot_present = Some(inventory::ration_slots(&check, slots));
-                let current = ocr::vitals_from_bars(&check, rows);
+                let current = ocr::vitals_from_fill(&check, indicators);
                 let grew = ration_effect_confirmed(&before, &current);
                 if grew && growth_seen {
-                    let vitals = ocr::best_vitals(&check, rows);
+                    let vitals = ocr::best_vitals(&check, indicators);
                     self.record_vitals(&vitals);
                     self.report_ration_used(&vitals);
                     return Ok(());
