@@ -4,6 +4,13 @@
 [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), версии следуют
 [Semantic Versioning](https://semver.org/lang/ru/).
 
+## [Unreleased]
+
+### Добавлено
+
+- Поддержка круговых индикаторов здоровья, еды и воды в Cortez Redux Ronin
+  Project. Интерфейс выбирается в настройках распознавания.
+
 ## [1.0.2] — 2026-12-28
 
 ### Исправлено

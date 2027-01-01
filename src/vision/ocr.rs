@@ -1,7 +1,7 @@
 //! Windows Runtime OCR and player-vitals extraction.
 
 use anyhow::{Context, Result};
-use image::{DynamicImage, GrayImage, Luma, RgbImage, imageops::FilterType};
+use image::{GrayImage, Luma, RgbImage, imageops::FilterType};
 use regex::Regex;
 use std::{fs, path::Path};
 use windows::{
@@ -12,6 +12,8 @@ use windows::{
     Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize},
     core::HSTRING,
 };
+
+use super::vitals::{Indicator, InventoryIndicators};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlayerVitals {
@@ -165,8 +167,8 @@ pub fn parse_payday_snapshot(snapshot: &OcrSnapshot) -> Option<u8> {
         .map(|item| item.1)
 }
 
-pub fn best_vitals(source: &RgbImage, rows: [u32; 3]) -> PlayerVitals {
-    let readings = super::vitals::read_bars(source, rows);
+pub fn best_vitals(source: &RgbImage, indicators: InventoryIndicators) -> PlayerVitals {
+    let readings = indicators.readings(source);
     let mut values = readings.map(|reading| reading.map(|(value, _)| value));
     // Digits refine a visible track. Don't associate unrelated inventory
     // numbers with a hidden track when a tooltip covers it.
@@ -174,10 +176,12 @@ pub fn best_vitals(source: &RgbImage, rows: [u32; 3]) -> PlayerVitals {
         let temp = std::env::temp_dir().join(format!("antiafk-vitals-{}", fastrand::u64(..)));
         if fs::create_dir(&temp).is_ok() {
             for (index, reading) in readings.into_iter().enumerate() {
-                if let Some((bar, row)) = reading
-                    && let Some(digit) = read_vital_digit(source, row, &temp.join("digit.png"))
-                    && digit.abs_diff(bar) <= 2
-                    && (digit == 0) == (bar == 0)
+                let (left, right, color, tolerance) = indicators.digits(source, index);
+                if let Some((fill, row)) = reading
+                    && let Some(digit) =
+                        read_vital_digit(source, [left, right], row, color, &temp.join("digit.png"))
+                    && digit.abs_diff(fill) <= tolerance
+                    && (digit == 0) == (fill == 0)
                 {
                     values[index] = Some(digit);
                 }
@@ -188,9 +192,11 @@ pub fn best_vitals(source: &RgbImage, rows: [u32; 3]) -> PlayerVitals {
     player_vitals(values)
 }
 
-pub fn vitals_from_bars(source: &RgbImage, rows: [u32; 3]) -> PlayerVitals {
+pub fn vitals_from_fill(source: &RgbImage, indicators: InventoryIndicators) -> PlayerVitals {
     player_vitals(
-        super::vitals::read_bars(source, rows).map(|reading| reading.map(|(value, _)| value)),
+        indicators
+            .readings(source)
+            .map(|reading| reading.map(|(value, _)| value)),
     )
 }
 
@@ -202,15 +208,22 @@ fn player_vitals([food, water, health]: [Option<u8>; 3]) -> PlayerVitals {
     }
 }
 
-fn read_vital_digit(source: &RgbImage, row: u32, path: &Path) -> Option<u8> {
-    let x0 = super::vitals::x(source, 1115);
-    let x1 = super::vitals::x(source, 1150);
+fn read_vital_digit(
+    source: &RgbImage,
+    [left, right]: [u32; 2],
+    row: u32,
+    color: Option<Indicator>,
+    path: &Path,
+) -> Option<u8> {
     let radius = (10 * source.height() / 1080).max(4);
-    let glyph = image::imageops::crop_imm(source, x0, row - radius, x1 - x0, radius * 2);
-    let mut gray = DynamicImage::ImageRgb8(glyph.to_image()).to_luma8();
-    for pixel in gray.pixels_mut() {
-        pixel.0[0] = if pixel.0[0] >= 175 { 0 } else { 255 };
-    }
+    let gray = GrayImage::from_fn(right - left, radius * 2, |x, y| {
+        let pixel = source.get_pixel(left + x, row - radius + y).0;
+        let foreground = color.map_or_else(
+            || image::Pixel::to_luma(&image::Rgb(pixel)).0[0] >= 175,
+            |color| color.fill(pixel),
+        );
+        Luma([if foreground { 0 } else { 255 }])
+    });
     let resized = image::imageops::resize(&gray, 210, 120, FilterType::Lanczos3);
     let mut canvas = GrayImage::from_pixel(234, 144, Luma([255]));
     image::imageops::overlay(&mut canvas, &resized, 12, 12);

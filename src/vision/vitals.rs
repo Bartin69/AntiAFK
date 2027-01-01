@@ -2,13 +2,17 @@
 
 use image::RgbImage;
 
+use crate::config::VitalsLayout;
+
+mod ronin;
+
 const ICON_LEFT: u32 = 775;
 const ICON_RIGHT: u32 = 794;
 const BAR_LEFT: u32 = 812;
 const BAR_END: u32 = 1100;
 
 #[derive(Clone, Copy)]
-enum Indicator {
+pub(super) enum Indicator {
     Food,
     Water,
     Health,
@@ -17,7 +21,7 @@ enum Indicator {
 const INDICATORS: [Indicator; 3] = [Indicator::Food, Indicator::Water, Indicator::Health];
 
 impl Indicator {
-    fn fill(self, [r, g, b]: [u8; 3]) -> bool {
+    pub(super) fn fill(self, [r, g, b]: [u8; 3]) -> bool {
         match self {
             Self::Food => r >= 160 && g >= 105 && g > b.saturating_add(38),
             Self::Water => b >= 145 && g >= 95 && g > r.saturating_add(35),
@@ -26,7 +30,51 @@ impl Indicator {
     }
 }
 
-pub(super) fn x(image: &RgbImage, value: u32) -> u32 {
+#[derive(Clone, Copy)]
+pub enum InventoryIndicators {
+    Bars([u32; 3]),
+    Ronin(u32),
+}
+
+impl InventoryIndicators {
+    pub fn locate(source: &RgbImage, layout: VitalsLayout) -> Option<Self> {
+        if source.width() < 320 || source.height() < 180 {
+            return None;
+        }
+        match layout {
+            VitalsLayout::Standard => inventory_rows(source).map(Self::Bars),
+            VitalsLayout::CortezRonin => ronin::locate(source).map(Self::Ronin),
+        }
+    }
+
+    pub(super) fn readings(self, source: &RgbImage) -> [Option<(u8, u32)>; 3] {
+        match self {
+            Self::Bars(rows) => read_bars(source, rows),
+            Self::Ronin(row) => ronin::read(source, row),
+        }
+    }
+
+    pub(super) fn digits(
+        self,
+        source: &RgbImage,
+        index: usize,
+    ) -> (u32, u32, Option<Indicator>, u8) {
+        match self {
+            Self::Bars(_) => (x(source, 1115), x(source, 1150), None, 2),
+            Self::Ronin(_) => {
+                let center = ronin::CENTERS[index];
+                (
+                    x(source, center + 28),
+                    x(source, center + 65),
+                    Some(INDICATORS[index]),
+                    4,
+                )
+            }
+        }
+    }
+}
+
+fn x(image: &RgbImage, value: u32) -> u32 {
     (value as f64 * image.width() as f64 / 1920.0).round() as u32
 }
 
@@ -34,10 +82,7 @@ fn y(image: &RgbImage, value: u32) -> u32 {
     (value as f64 * image.height() as f64 / 1080.0).round() as u32
 }
 
-pub fn inventory_rows(image: &RgbImage) -> Option<[u32; 3]> {
-    if image.width() < 320 || image.height() < 180 {
-        return None;
-    }
+fn inventory_rows(image: &RgbImage) -> Option<[u32; 3]> {
     let left = x(image, ICON_LEFT);
     let right = x(image, ICON_RIGHT);
     let radius = y(image, 8).max(3);
@@ -63,7 +108,7 @@ pub fn inventory_rows(image: &RgbImage) -> Option<[u32; 3]> {
         .map(|(_, rows)| rows)
 }
 
-pub(super) fn read_bars(image: &RgbImage, rows: [u32; 3]) -> [Option<(u8, u32)>; 3] {
+fn read_bars(image: &RgbImage, rows: [u32; 3]) -> [Option<(u8, u32)>; 3] {
     let left = x(image, BAR_LEFT);
     let right = x(image, BAR_END);
     let radius = y(image, 7).max(2);

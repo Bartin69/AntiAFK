@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, atomic::Ordering};
 
 use crate::{
     app::metadata,
-    config::{Config, SPECIAL_KEYS, discover_launcher},
+    config::{Config, SPECIAL_KEYS, VitalsLayout, discover_launcher},
     engine::{self, EngineControl, EngineState, RuntimeState, SharedControl, SharedState},
     telegram::TelegramService,
 };
@@ -583,7 +583,17 @@ impl AntiAfkApp {
             &mut self.config.payday_menu_open_seconds,
         );
         ui.add_space(16.0);
-        section(ui, "Еда и вода");
+        section(ui, "Здоровье, еда и вода");
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Интерфейс инвентаря").color(MUTED));
+            egui::ComboBox::from_id_salt("inventory-vitals-layout")
+                .selected_text(self.config.vitals_layout.label())
+                .show_ui(ui, |ui| {
+                    for layout in [VitalsLayout::Standard, VitalsLayout::CortezRonin] {
+                        ui.selectable_value(&mut self.config.vitals_layout, layout, layout.label());
+                    }
+                });
+        });
         ui.checkbox(
             &mut self.config.auto_consume_enabled,
             "Автоматически использовать ИРП при еде или воде 0",

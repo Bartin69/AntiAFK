@@ -18,6 +18,7 @@
   "payday_check_enabled": true,
   "payday_check_interval_seconds": 600.0,
   "payday_menu_open_seconds": 1.5,
+  "vitals_layout": "standard",
   "inventory_key": "I",
   "inventory_key_confirmed": false,
   "phone_close_key": "PAGEUP",
